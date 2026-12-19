@@ -8,5 +8,6 @@ PYTHON="${PYTHON:-.venv/Scripts/python.exe}"
 ROOT="$(cygpath -m "$PWD")"
 "$PYTHON" -m PyInstaller --noconfirm --onefile --noconsole --name PathOpen \
   --runtime-tmpdir '%LOCALAPPDATA%\PathOpen\runtime' --icon "$ROOT/path_open.ico" --version-file "$ROOT/win_version.txt" \
+  --add-data "$ROOT/path_open_icon.png;." \
   --distpath dist --workpath build/work --specpath build/spec "$ROOT/path_open.py"
 sha256sum dist/PathOpen.exe

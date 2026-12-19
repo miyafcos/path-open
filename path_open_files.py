@@ -18,12 +18,35 @@ COPY_RETRY_SECONDS = 15.0  # 1 本の exe は、止めたあとも展開役が�
 CREATE_NO_WINDOW = 0x08000000
 
 
+# ---------------------------------------------------------------- Windows の API・ログの文字
+
+def _k32():
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    for name in ("CreateMutexW", "OpenMutexW", "CreateEventW", "OpenEventW"):
+        getattr(k32, name).restype = ctypes.c_void_p
+    for name in ("SetEvent", "ResetEvent", "CloseHandle"):
+        getattr(k32, name).argtypes = [ctypes.c_void_p]
+    return k32
+
+
+def _is_admin() -> bool:
+    try:
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except Exception:
+        return False
+
+
+def _text_digest(text: str) -> dict:
+    """ログにはクリップボードの文字を残さない (パスワードの可能性がある)。長さとハッシュの頭だけ。"""
+    return {"len": len(text), "sha256": hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()[:12]}
+
+
 # ---------------------------------------------------------------- ショートカット
 
 def _powershell(script: str, **env: str) -> str:
     """PowerShell を 1 回動かして出力を返す (パスは環境変数で渡し、引用の崩れを避ける)。失敗は例外にする。"""
-    r = subprocess.run([os.environ["SystemRoot"] + r"\System32\WindowsPowerShell\v1.0\powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
-                        "[Console]::OutputEncoding = [Text.Encoding]::UTF8; " + script],
+    r = subprocess.run([os.environ["SystemRoot"] + r"\System32\WindowsPowerShell\v1.0\powershell.exe",
+                        "-NoProfile", "-NonInteractive", "-Command", "[Console]::OutputEncoding = [Text.Encoding]::UTF8; " + script],
                        env=dict(os.environ, **env), check=True, timeout=60, creationflags=CREATE_NO_WINDOW,
                        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     return r.stdout.decode("utf-8", "replace")
@@ -61,6 +84,16 @@ def read_shortcuts(lnks: list[Path]) -> list[tuple[str, str]]:
     if len(rows) != len(lnks):
         raise OSError("ショートカットを読めませんでした")
     return [(a.strip(), b.strip()) for a, _, b in rows]
+
+
+def double_click_action(frozen: bool, in_install_dir: bool, installed: bool, same: bool,
+                        complete: bool = True) -> str:
+    """引数なしで開かれたときにすること: settings / repair (同じ版で入口が欠けている) / install / update。"""
+    if not frozen:
+        return "install"
+    if in_install_dir or (installed and same):
+        return "settings" if complete else "repair"
+    return "update" if installed else "install"
 
 
 # ---------------------------------------------------------------- exe の差し替え

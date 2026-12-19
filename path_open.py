@@ -8,7 +8,7 @@
                                「設定 > アプリ」の一覧に載せて起動)。--yes で確認を省く
   PathOpen.exe --uninstall     常駐を止め、自動起動・スタートメニュー・デスクトップ・アプリの一覧から外す (入れたフォルダは残す)。--yes で確認を省く
   PathOpen.exe --quit          動いている常駐を止める
-  PathOpen.exe --serve         常駐してホットキーを待つ
+  PathOpen.exe --serve         常駐してホットキーを待つ (画面の右下にアイコンを出す。クリックで設定画面)
   PathOpen.exe --resolve TEXT [--out FILE]   候補を JSON で出す (開かない)
   PathOpen.exe --open TEXT     1 回だけ直して開く
   (Python から動かすときは pythonw -X utf8 path_open.py <同じ引数>)
@@ -27,7 +27,6 @@ from __future__ import annotations
 
 import argparse
 import ctypes
-import hashlib
 import json
 import os
 import shutil
@@ -43,11 +42,13 @@ from pathlib import Path
 
 import path_open_resolver as rs
 import path_open_settings as st
-from path_open_files import (desktop_dir, drop_old, enable_startup_entry, make_shortcut, read_shortcuts, register_uninstall,
-                             restore_old, same_file, stage_exe, swap_exe, uninstall_registered, unregister_uninstall)
+from path_open_files import (_is_admin, _k32, _text_digest, desktop_dir, double_click_action, drop_old, enable_startup_entry,
+                             make_shortcut, read_shortcuts, register_uninstall, restore_old, same_file, stage_exe, swap_exe,
+                             uninstall_registered, unregister_uninstall)
 from path_open_pick import choose, close_notices, read_clipboard
 from path_open_pick import short as _short
 from path_open_resolver import Cand, dead_volumes, resolve, should_auto_open
+from path_open_tray import Tray
 
 APP_NAME = "PathOpen"
 FROZEN = bool(getattr(sys, "frozen", False))
@@ -56,7 +57,7 @@ CONFIG_NAME = "path_open.json"
 EXE_NAME = "PathOpen.exe"
 LNK_NAME = "PathOpen Hotkey.lnk"
 MENU_LNK_NAME = "パスを開く の設定.lnk"  # スタートメニューとデスクトップの入口
-KEY_HINT = "\n\n(キーを変えるときは、デスクトップかスタートメニューの「パスを開く の設定」を開いてください)"
+KEY_HINT = "\n\n(キーを変えるときは、画面の右下の「パスを開く」のアイコンを押してください。見当たらないときは「∧」の中にあります)"
 MUTEX_NAME = "Local\\PathOpenHotkey"
 SETUP_MUTEX_NAME = "Local\\PathOpenSetup"  # 入れる・外すの途中
 QUIT_EVENT_NAME = "Local\\PathOpenQuit"
@@ -78,6 +79,7 @@ _MUTEX = None  # 常駐の二重起動を防ぐハンドル (プロセスが終�
 _QUIT = None  # --quit から止めるためのイベント
 _READY = None  # 待ち受けている間だけ持つイベント (入れる側・設定画面が「動いている」を確かめる)
 _BUSY = threading.Lock()  # 1 回分の処理 (解決・一覧) が動いている間は取られている
+_ASKING = threading.Lock()  # 「終了しますか？」を出している間は取られている
 _RAISE = threading.Event()  # 処理中にもう一度押されたら、一覧を前に出す
 LOG_PATHS = False  # 設定の log_paths が true なら、開いたパスもログに残す (ふだんは残さない)
 HOTKEY: st.Hotkey = st.DEFAULT_HOTKEY  # main で settings.json から読む
@@ -107,11 +109,6 @@ def apply_config(cfg: dict) -> None:
         rs.configure({})
     if isinstance(cfg.get("log"), str):
         LOG_PATH = Path(os.path.expandvars(os.path.expanduser(cfg["log"])))
-
-
-def _text_digest(text: str) -> dict:
-    """ログにはクリップボードの文字を残さない (パスワードの可能性がある)。長さとハッシュの頭だけ。"""
-    return {"len": len(text), "sha256": hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()[:12]}
 
 
 def _paths(**kw) -> dict:
@@ -228,15 +225,6 @@ def _worker() -> None:
         _BUSY.release()
 
 
-def _k32():
-    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    for name in ("CreateMutexW", "OpenMutexW", "CreateEventW", "OpenEventW"):
-        getattr(k32, name).restype = ctypes.c_void_p
-    for name in ("SetEvent", "ResetEvent", "CloseHandle"):
-        getattr(k32, name).argtypes = [ctypes.c_void_p]
-    return k32
-
-
 def is_running() -> bool:
     k32 = _k32()
     h = k32.OpenMutexW(0x00100000, False, MUTEX_NAME)  # SYNCHRONIZE
@@ -296,6 +284,40 @@ def _busy_note() -> str:
             "［キーを変える］を押して、別のキーにしてください。")
 
 
+def _fire() -> None:
+    """キーを押されたとき・右下のアイコンのメニューで選ばれたとき。"""
+    try:
+        user32.AllowSetForegroundWindow(-1)
+    except Exception:
+        pass
+    # 「見つかりませんでした」などが出たままなら、閉じて次を探す
+    if _BUSY.acquire(timeout=1 if close_notices() else 0):
+        _RAISE.clear()
+        threading.Thread(target=_worker, daemon=True).start()
+    else:
+        _RAISE.set()  # 一覧が出ていれば前に出す
+
+
+def _ask_quit() -> None:
+    if not _ASKING.acquire(blocking=False):
+        return
+    try:
+        if message(f"パスを開く機能を終了しますか？\n\n終了すると、{HOTKEY.label} を押しても、フォルダが開かなくなります。\n"
+                   "次に PC を起動するか、スタートメニューの「パスを開く の設定」を開くと、また使えるようになります。",
+                   flags=MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) == IDYES:
+            _k32().SetEvent(_QUIT)
+    finally:
+        _ASKING.release()
+
+
+def _tray() -> Tray:
+    """画面の右下のアイコン。閉じたあとに、設定画面をどこから出すか迷わないように。"""
+    icon = sys.executable if FROZEN else str(Path(__file__).with_name("path_open.ico"))
+    return Tray(f"パスを開く ({HOTKEY.label})\nクリックすると設定が開きます", icon, sys.executable,
+                [(f"コピーしたパスを開く ({HOTKEY.label})", _fire), ("キーを変える・設定…", show_settings), ("", None), ("終了", _ask_quit)],
+                show_settings, log).start()
+
+
 def serve() -> int:
     from ctypes import wintypes as wt
 
@@ -328,6 +350,7 @@ def serve() -> int:
         drop_old(INSTALL_DIR / EXE_NAME)
     roots = [r for r, _ in rs.current_roots()]
     log("start", pid=os.getpid(), hotkey=HOTKEY.text(), n_roots=len(roots), **_paths(exe=str(sys.executable), roots=roots))
+    tray = _tray()
     msg = wt.MSG()
     handles = (ctypes.c_void_p * 1)(_QUIT)
     user32.MsgWaitForMultipleObjects.argtypes = [wt.DWORD, ctypes.POINTER(ctypes.c_void_p), wt.BOOL, wt.DWORD, wt.DWORD]
@@ -346,20 +369,12 @@ def serve() -> int:
                 if msg.message == WM_QUIT:
                     return 0
                 if msg.message == WM_HOTKEY:
-                    try:
-                        user32.AllowSetForegroundWindow(-1)
-                    except Exception:
-                        pass
-                    # 「見つかりませんでした」などが出たままなら、閉じて次を探す
-                    if _BUSY.acquire(timeout=1 if close_notices() else 0):
-                        _RAISE.clear()
-                        threading.Thread(target=_worker, daemon=True).start()
-                    else:
-                        _RAISE.set()  # 一覧が出ていれば前に出す
+                    _fire()
                 user32.TranslateMessage(ctypes.byref(msg))
                 user32.DispatchMessageW(ctypes.byref(msg))
     finally:
         user32.UnregisterHotKey(None, 1)
+        tray.stop()
 
 
 # ---------------------------------------------------------------- 入れる・外す
@@ -383,13 +398,6 @@ def desktop_lnk() -> Path:
 def _shortcut_target(lnk: Path) -> str:
     """今あるショートカットの起動先 (無ければ空)。"""
     return read_shortcuts([lnk])[0][0]
-
-
-def _is_admin() -> bool:
-    try:
-        return bool(ctypes.windll.shell32.IsUserAnAdmin())
-    except Exception:
-        return False
 
 
 def _guarded(what: str, confirm: bool, fn) -> int:
@@ -448,7 +456,11 @@ def launch_resident(wait: float = LAUNCH_WAIT_SECONDS) -> str:
 
 
 def show_settings() -> None:
-    """設定画面を別のプロセスで出す (常駐の一覧の［キーを変える］から)。"""
+    """設定画面を別のプロセスで出す (右下のアイコン・常駐の一覧の［キーを変える］から)。"""
+    try:
+        user32.AllowSetForegroundWindow(-1)  # 設定画面が前に出られるように
+    except Exception:
+        pass
     target, args, workdir = _launch_target("--settings")
     subprocess.Popen(f'"{target}" {args}', cwd=str(workdir), close_fds=True, creationflags=DETACHED_PROCESS,
                      env=dict(os.environ, PYINSTALLER_RESET_ENVIRONMENT="1"))
@@ -572,11 +584,11 @@ def _put_in_place(target: Path, launch: bool) -> str:
     except Exception:
         _go_back(target, swapped, was_running)
         raise
-    if first:  # 使う人が消したデスクトップのアイコンを、入れ替えのたびに作り直さない
-        try:
+    try:
+        if first or desktop_lnk().exists():  # 使う人が消したデスクトップのアイコンは、入れ替えのたびに作り直さない (残っていれば、今の版に向ける)
             make_shortcut(desktop_lnk(), *_launch_target("--settings"))
-        except Exception:
-            log("desktop_icon_failed", trace=_trace(800))
+    except Exception:
+        log("desktop_icon_failed", trace=_trace(800))
     log("entries", re_enabled=enable_startup_entry(LNK_NAME))
     if not launch:
         drop_old(target)
@@ -711,16 +723,6 @@ def open_settings(header: str = "", note: str = "", launch: bool = True) -> int:
         st.SettingsWindow(HOTKEY, _apply_hotkey, _uninstall_from_window, header=header, note=note, ready=is_ready).run()
         release()
     return 0
-
-
-def double_click_action(frozen: bool, in_install_dir: bool, installed: bool, same: bool,
-                        complete: bool = True) -> str:
-    """引数なしで開かれたときにすること: settings / repair (同じ版で入口が欠けている) / install / update。"""
-    if not frozen:
-        return "install"
-    if in_install_dir or (installed and same):
-        return "settings" if complete else "repair"
-    return "update" if installed else "install"
 
 
 # ---------------------------------------------------------------- 入口

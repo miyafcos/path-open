@@ -237,8 +237,7 @@ class SettingsWindow:
         tk.Label(root, text="いまのキー", font=(FONT, 11), bg=BG).pack(anchor="w", pady=(16, 0), **pad)
         self.key_label = tk.Label(root, text=current.label, font=(FONT, 22, "bold"), bg=BG)
         self.key_label.pack(anchor="w", **pad)
-        tk.Label(root, text="パスをコピーして、このキーを押すと、そのフォルダが開きます。\n"
-                            "この画面は、デスクトップかスタートメニューの「パスを開く の設定」から出せます。",
+        tk.Label(root, text="パスをコピーして、このキーを押すと、そのフォルダが開きます。",
                  font=(FONT, 11), bg=BG, justify="left").pack(anchor="w", pady=(4, 12), **pad)
         row = tk.Frame(root, bg=BG)
         row.pack(anchor="w", **pad)
@@ -256,6 +255,13 @@ class SettingsWindow:
         self.status = tk.Label(root, text=note, font=(FONT, 11), fg="#1b6e2a" if welcome else "#b00020", bg=BG, justify="left",
                                anchor="nw", wraplength="400p", height=3)
         self.status.pack(anchor="w", fill="x", pady=(12, 0), **pad)
+        self.guide = tk.Label(root, font=(FONT, 11), bg="#eef4ff", justify="left", anchor="w", padx=12, pady=8, compound="left")
+        try:
+            self.icon = tk.PhotoImage(master=root, file=str(Path(__file__).with_name("path_open_icon.png")))  # 回収されないように持っておく
+        except tk.TclError:
+            self.icon = ""  # 絵が無くても、文だけで出す
+        self.guide.pack(fill="x", pady=(8, 0), **pad)
+        self.show_guide()
         bottom = tk.Frame(root, bg=BG)
         bottom.pack(fill="x", pady=(20, 20), **pad)
         tk.Button(bottom, text="この PC から外す", font=(FONT, 10), command=self.on_uninstall).pack(side="left")
@@ -266,6 +272,15 @@ class SettingsWindow:
             root.attributes("-topmost", True)
             root.after(300, lambda: root.attributes("-topmost", False))
             root.after(50, root.focus_force)
+
+    def show_guide(self) -> None:
+        """この画面を次に出す方法。キーが動いていない間は、右下のアイコンも出ていない。"""
+        if self.ready():
+            self.guide.config(image=self.icon, text="  この画面は、パソコンの画面の右下にある、このアイコンを押すと出せます。\n"
+                                                    "  見当たらないときは、時計の左のほうの「∧」を押すと出てきます。")
+        else:
+            self.guide.config(image="", text="この画面は、デスクトップかスタートメニューの「パスを開く の設定」から出せます。\n"
+                                             "キーが動き出すと、画面の右下のアイコンからも出せるようになります。")
 
     def say(self, text: str, ok: bool = False) -> None:
         self.status.config(text=text, fg="#1b6e2a" if ok else "#b00020")
@@ -316,13 +331,16 @@ class SettingsWindow:
         self.current, self.warning = hk, ""
         self.key_label.config(text=hk.label, fg="#000000")
         self.say(f"{hk.label} に変えました。パスをコピーして、このキーを押してみてください。", ok=True)
+        self.show_guide()
 
     def try_out(self) -> None:
         """ためしのパスをコピーして、キーを押してもらう。"""
         if self.capturing:
             self.stop_capture()
         if not self.ready():
-            self.say(self.warning or "いまはキーが動いていません。先に［キーを変える］を押して、別のキーにしてください。")
+            self.say(self.warning or "パスを開く機能が止まっています。この画面を閉じて、デスクトップかスタートメニューの"
+                                     "「パスを開く の設定」を開くと、また動きます。")
+            self.show_guide()
             return
         path = sample_path()
         if not write_clipboard(path):

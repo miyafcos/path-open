@@ -1,3 +1,5 @@
+<img src="mac/app/icon_1024.png" width="112" alt="青い四角に、黄色い開いたフォルダのアイコン">
+
 # パスを開く (path-open)
 
 **チャットやメールに貼られた「フォルダの場所」をコピーして、キーを 1 回押すだけで、そのフォルダが開きます。**
@@ -26,8 +28,8 @@
 
 キーは設定画面で変えられます。
 
-- Windows: デスクトップかスタートメニューの「パスを開く の設定」
-- Mac: 画面の右上のフォルダのマーク >「キーを変える・設定…」
+- Windows: 画面の右下 (時計の左のほう) の「パスを開く」のアイコンをクリック。見当たらないときは「∧」の中か、デスクトップの「パスを開く の設定」
+- Mac: 画面の右上の、開いたフォルダのマーク >「キーを変える・設定…」
 
 くわしい説明: [Windows](docs/使い方_Windows.txt) / [Mac](docs/使い方_Mac.txt)
 
@@ -52,9 +54,25 @@
 
 ## 入れ方
 
-配布用のアプリはまだ置いていません。ソースから作ってください。
+[Releases](https://github.com/miyafcos/path-open/releases/latest) から、できあがったアプリをダウンロードできます。管理者の権限は要りません。
 
 ### Windows (Windows 11 で確認)
+
+1. `PathOpen.exe` をダウンロードして、ダブルクリックする
+2. 「この PC に入れますか？」と出たら「はい」を押す
+
+署名を付けていないので、「Windows によって PC が保護されました」と出ます。「詳細情報」→「実行」で進めます。
+
+### Mac (macOS 26.5.1・Apple シリコンで確認)
+
+1. `PathOpen-Mac.zip` をダウンロードして、ダブルクリックする
+2. 出てきた「パスを開く」をダブルクリックし、「この Mac に入れますか？」と出たら「入れる」を押す
+
+Developer ID で署名し、Apple の公証を通してあります。
+
+## ソースから作る
+
+### Windows
 
 Python 3.12 と PyInstaller で `PathOpen.exe` を作ります。Git Bash で動かします。
 
@@ -64,16 +82,13 @@ python -m venv .venv
 bash build_exe.sh        → dist/PathOpen.exe
 ```
 
-できた `PathOpen.exe` をダブルクリックすると、「この PC に入れますか？」と出ます。管理者の権限は要りません。
 入れる前に試すときは、開かずに候補だけを見られます (Python だけで動きます)。
 
 ```
 python -X utf8 path_open.py --resolve "営業/見積/2026年度"
 ```
 
-署名を付けていないので、ほかの PC に渡すと「Windows によって PC が保護されました」と出ます。
-
-### Mac (macOS 26.5.1・Apple シリコンで確認)
+### Mac
 
 Xcode の入った Mac で作ります。
 
@@ -81,7 +96,12 @@ Xcode の入った Mac で作ります。
 bash mac/build_app.sh make ~/pathopen_work        → ~/pathopen_work/パスを開く.app
 ```
 
-できた app をダブルクリックすると、「この Mac に入れますか？」と出ます。仕組み・署名・公証は [mac/README.md](mac/README.md) にあります。
+仕組み・署名・公証は [mac/README.md](mac/README.md) にあります。
+
+### 画面の右下のアイコン (Windows 11)
+
+Windows 11 は、新しいアプリのアイコンを「∧」の中に隠します。見つけやすいように、はじめに 1 回だけ、タスクバーに直接出す設定 (`HKEY_CURRENT_USER\Control Panel\NotifyIconSettings` の、このアプリの分の `IsPromoted`) を入れます。
+そのあと自分で「∧」の中へ移したら、その設定を変えません。
 
 ## 探す場所
 
@@ -101,7 +121,7 @@ bash mac/build_app.sh make ~/pathopen_work        → ~/pathopen_work/パスを�
 | ファイル | 中身 |
 |---|---|
 | `path_open.py` | Windows 版の本体 (常駐・キーの登録・入れる・外す) |
-| `path_open_settings.py`・`path_open_pick.py` | 設定画面・候補の一覧 |
+| `path_open_settings.py`・`path_open_pick.py`・`path_open_tray.py` | 設定画面・候補の一覧・画面の右下のアイコン |
 | `path_open_files.py` | 入れる・外すときのファイルの操作 |
 | `path_open_parse.py`・`path_open_names.py` | 貼られた文字の整形・名前の比べ方 |
 | `path_open_resolver.py`・`path_open_fs.py` | 実在するフォルダに当てはめる処理 |
@@ -123,7 +143,7 @@ Mac:
 osascript -l JavaScript mac/path_open_mac.js --golden golden_cases.json "$(mktemp -d)"
 ```
 
-テストは一時フォルダを使い、フォルダを開く操作はしません。Windows 版では、Ctrl + Alt + Shift + F11 の登録と、レジストリ (HKEY_CURRENT_USER) への試験用のキーの書き込みを一瞬だけして、元に戻します。
+テストは一時フォルダを使い、フォルダを開く操作はしません。Windows 版では、Ctrl + Alt + Shift + F11 の登録と、レジストリ (HKEY_CURRENT_USER) への試験用のキーの書き込みを一瞬だけして、元に戻します。画面の右下に試験用のアイコンは出しません。
 テストに出てくる会社名・人名・フォルダ名は、すべて架空のものです。
 
 ## 確かめていないこと

@@ -208,6 +208,33 @@ func ask(_ text: String, info: String, buttons: [String], warning: Bool = false)
     return a.runModal().rawValue - NSApplication.ModalResponse.alertFirstButtonReturn.rawValue
 }
 
+/// メニューバーのマーク。アプリのアイコンと同じ「開いたフォルダ」の図形 (座標は make_icon.py と同じ)。色は明るい・暗いメニューバーに合わせて変わる
+func menuIcon(width: CGFloat = 19) -> NSImage {
+    let back: [(CGFloat, CGFloat)] = [(190, 250), (420, 250), (490, 330), (770, 330), (770, 740), (190, 740)]
+    let front: [(CGFloat, CGFloat)] = [(300, 450), (880, 450), (770, 745), (185, 745)]
+    let k = width / 760
+    let img = NSImage(size: NSSize(width: width, height: width * 560 / 760), flipped: true) { _ in
+        for (points, alpha) in [(back, CGFloat(0.5)), (front, CGFloat(1))] {
+            let p = NSBezierPath()
+            for (i, q) in points.enumerated() {
+                let at = NSPoint(x: (q.0 - 153) * k, y: (q.1 - 217) * k)
+                if i == 0 { p.move(to: at) } else { p.line(to: at) }
+            }
+            p.close()
+            p.lineJoinStyle = .round
+            p.lineWidth = 56 * k
+            NSGraphicsContext.current?.compositingOperation = .copy  // 重なる所を濃くしない
+            NSColor.black.withAlphaComponent(alpha).set()
+            p.fill()
+            p.stroke()
+        }
+        return true
+    }
+    img.isTemplate = true
+    img.accessibilityDescription = appTitle
+    return img
+}
+
 /// 設定画面: いまのキー・キーを変える・はじめのキーに戻す・試してみる・外す
 final class SettingsWindow: NSObject, NSWindowDelegate {
     let window = NSWindow(contentRect: .zero, styleMask: [.titled, .closable], backing: .buffered, defer: false)
@@ -233,14 +260,18 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
         close.keyEquivalent = "\r"
         let bottom = NSStackView(views: [remove, NSView(), close])
         bottom.distribution = .fill
+        let mark = NSImageView(image: menuIcon(width: 30))
+        mark.contentTintColor = .labelColor
+        let guide = NSStackView(views: [mark, label("この画面は、画面の右上にある、このマークを押すと出せます。\n見当たらないときは、Command + スペース を押して「パスを開く」と入れてください。")])
+        guide.spacing = 12
         let stack = NSStackView(views: [
             header, label("いまのキー"), keyLabel,
-            label("パスをコピーして、このキーを押すと、そのフォルダが開きます。\n画面の右上のフォルダのマークからも、開いたり、この画面を出したりできます。"),
-            NSStackView(views: [change, reset, tryIt]), status, bottom])
+            label("パスをコピーして、このキーを押すと、そのフォルダが開きます。"),
+            NSStackView(views: [change, reset, tryIt]), status, guide, bottom])
         stack.orientation = .vertical
         stack.alignment = .leading
         stack.spacing = 10
-        stack.setCustomSpacing(20, after: status)
+        stack.setCustomSpacing(20, after: guide)
         stack.edgeInsets = NSEdgeInsets(top: 20, left: 24, bottom: 20, right: 24)
         status.heightAnchor.constraint(greaterThanOrEqualToConstant: 52).isActive = true
         bottom.widthAnchor.constraint(equalToConstant: 520).isActive = true
@@ -643,7 +674,8 @@ final class Resident: NSObject, NSApplicationDelegate {
 
     private func makeMenu() {
         let i = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-        i.button?.image = NSImage(systemSymbolName: "folder", accessibilityDescription: appTitle)
+        i.button?.image = menuIcon()
+        i.button?.toolTip = appTitle
         item = i
         refreshMenu()
     }
@@ -845,6 +877,9 @@ func selfTest(_ dir: String) -> Int32 {
         v.cacheDisplay(in: v.bounds, to: rep)
         check(name, (try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: dir + "/" + name + ".png"))) != nil)
     }
+    let mark = NSImageView(image: menuIcon(width: 190))
+    mark.frame = NSRect(x: 0, y: 0, width: 190, height: 140)
+    shot(mark, "menu_icon")
     let s = r.settingsWindow
     s.show(welcome: true)
     shot(s.window.contentView!, "settings_welcome")

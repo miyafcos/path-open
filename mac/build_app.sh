@@ -15,7 +15,7 @@ set -eu
 export LANG=ja_JP.UTF-8
 HERE="$(cd "$(dirname "$0")" && pwd)"
 CMD="$1"; WORK="$2"
-NAME="パスを開く"; TEAM="${APPLE_TEAM_ID:-}"; VERSION="2.0"
+NAME="パスを開く"; TEAM="${APPLE_TEAM_ID:-}"; VERSION="2.1"
 export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
 mkdir -p "$WORK"
 
