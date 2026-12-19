@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 
+import gc
 import json
 import os
 import shutil
@@ -661,6 +662,7 @@ class ResolveTest(unittest.TestCase):
 
     def test_65_settings_window_builds_without_showing(self):
         applied: list[st.Hotkey] = []
+        self.addCleanup(gc.collect)  # 画面の部品を、作ったスレッドで片付ける
         w = st.SettingsWindow(st.DEFAULT_HOTKEY, lambda hk: applied.append(hk) or "", lambda: "外しました。",
                               header="入れました。", show=False)
         try:
@@ -679,6 +681,7 @@ class ResolveTest(unittest.TestCase):
             w.root.destroy()
 
     def test_66_settings_window_shows_error_and_keeps_key(self):
+        self.addCleanup(gc.collect)  # 画面の部品を、作ったスレッドで片付ける
         w = st.SettingsWindow(st.DEFAULT_HOTKEY, lambda hk: "Ctrl + Alt + P は、ほかのソフトが使っています。",
                               lambda: "", show=False)
         try:

@@ -744,6 +744,8 @@ def _resolve(text: str, roots: list[tuple[str, bool]], total: float) -> list[Can
         sure = [c for c in got if c.kind != "partial" and c.score >= AUTO_OPEN_SCORE]
         if sure:
             p, sure = _fuller(p, sure, roots, clock, firm, pool)
+            for c in sure if not p.pathlike and any(v.pathlike for v in variants) else []:  # 「担当/期限」の下の行の「数学」など
+                _hold(c, "パスらしい行は、ほかにある")
             extra = _from_other_lines(p, variants, roots, clock, sure, firm)
             for c in extra + sure if extra else []:
                 _hold(c, "別の行にも別の場所が書いてある")

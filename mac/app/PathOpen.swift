@@ -3,11 +3,11 @@
 // 動き方は、どこから起動されたかで変わる:
 //   ダウンロードした場所など     入れる・入れ替える画面を出し、~/Applications/パスを開く.app に入れて常駐を始める
 //   ~/Applications/パスを開く.app  常駐に「設定を出して」と伝える (常駐していなければ始める)
-//   --resident (launchd から)    メニューバーに常駐し、キーが押されたらクリップボードのパスを開く
+//   --resident (launchd から)    メニューバーに常駐し、キーか Command + C の 2 回押しで、クリップボードのパスを開く
 //   --selftest <フォルダ>        画面を出さずに、キーの読み書き・登録・画面の絵 (PNG) を確かめる
 //
 // パスを直して探す処理は Resources/path_open_mac.js (osascript で動かす)。ここは常駐・キー・画面・入れる/外す。
-// JS とのやり取りは標準入出力の 1 行 1 JSON: 初めに {"text": …} を渡し、JS は「@UI {…}」の行で画面を頼み、一覧のときは {"pick": 番号} を待つ。
+// JS とのやり取りは標準入出力の 1 行 1 JSON: 初めに {"text": …, "quick": 2 回押しか} を渡し、JS は「@UI {…}」の行で画面を頼み、一覧のときは {"pick": 番号} を待つ。
 //
 // 試験用の環境変数: PATHOPEN_TEST=1 (launchd のラベルを分け、画面・メニューバーを出さない)・CFFIXED_USER_HOME (ホームの差し替え)・
 //   PATH_OPEN_TEXT (クリップボードの代わりの文字)
@@ -29,7 +29,8 @@ let welcomeURL = supportDir.appendingPathComponent("welcome")  // 入れた直�
 let installedApp = home.appendingPathComponent("Applications/パスを開く.app", isDirectory: true)
 let agentURL = home.appendingPathComponent("Library/LaunchAgents/\(agentLabel).plist")
 let showName = Notification.Name(agentLabel + ".show")
-let fireName = Notification.Name(agentLabel + ".fire")  // 試験のときだけ受ける
+let fireName = Notification.Name(agentLabel + ".fire")  // 試験のときだけ受ける (キーが押されたことにする)
+let copyName = Notification.Name(agentLabel + ".copy")  // 同上 (2 回押しがあったことにする)
 let buildNumber = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "0"
 
 struct Failure: Error { let text: String }
@@ -165,6 +166,122 @@ final class KeyListener {
     }
 }
 
+// MARK: - Command + C を 2 回
+
+/// Command + C が 2 回続けて押されたかの見分け。見るのは、Command だけが押されているか・コピーの回数 (changeCount)・C のキーが下がっているか。
+/// ほかのキーは見ないので、キー入力の監視の許可は要らない。C のキーの状態を読めない Mac では、コピーが続いた間隔だけで見分ける
+struct DoubleCopy {
+    static let window = 0.6   // 1 回目のコピーから、2 回目を待つ時間
+    static let burst = 0.1    // これより短い間隔の続きは、1 回のコピーの中の書き込みとみなす (C のキーを読めないとき)
+    static let settle = 0.2   // 2 回目のコピーを、元のアプリが書き終わるまで待つ時間
+    static let rest = 0.8     // 開いたあと・押しっぱなしのあと、コピーが止まってから次を数え始めるまでの時間
+    private var copies: Int?
+    private var keyDown = false, keyReadable = false, muted = false
+    private var presses: [Double] = []          // C を押した時刻 (Command といっしょのときだけ)
+    private var commandAt = -9.0, changedAt = -9.0
+    private var first: (at: Double, command: Bool)?
+    private var second: Double?
+
+    /// 細かく見る必要があるか (ふだんはゆっくり見る)
+    var busy: Bool { first != nil || second != nil }
+
+    /// 一定の間隔で呼ぶ。2 回目のコピーが済んだら、1 度だけ true を返す
+    mutating func tick(now: Double, command: Bool, copies n: Int, key: Bool) -> Bool {
+        if command { commandAt = now }
+        if key && !keyDown && command { presses.append(now); keyReadable = true }
+        keyDown = key
+        presses.removeAll { now - $0 > 2 * DoubleCopy.window }
+        let changed = copies != nil && n != copies, before = changedAt
+        copies = n
+        if changed { changedAt = now }
+        if muted {
+            if now - changedAt > DoubleCopy.rest { muted = false; presses = [] }
+            return false
+        }
+        if let s = second {
+            // すぐ次のコピーが続くのは、C の押しっぱなし (キーの自動の繰り返しは 0.03〜0.09 秒おき。3 回押しは 0.15 秒より空く)
+            if changed && !keyReadable && now - s >= DoubleCopy.burst && now - before < 0.15 { return stop(false) }
+            return now - max(s, changedAt) >= DoubleCopy.settle ? stop(true) : false
+        }
+        if let f = first {
+            if now - f.at > DoubleCopy.window {
+                first = nil
+            } else if again(f, now: now, gap: changed ? now - before : 0) {
+                second = now
+                return false
+            } else if changed && !f.command && now - commandAt <= 0.3 {
+                first = nil   // 選ぶだけでコピーするアプリや右クリックのあとの Command + C は、1 回目として数え直す
+            }
+        }
+        if changed && first == nil {
+            first = (now, now - commandAt <= 0.3 && (!keyReadable || !presses.isEmpty))   // C を押していなければ、切り取りなど
+            if twice(now) { second = now }   // コピーの遅いアプリ: 書き込まれたときには、もう 2 回押されている
+        }
+        return false
+    }
+
+    private func again(_ f: (at: Double, command: Bool), now: Double, gap: Double) -> Bool {
+        if !keyReadable { return f.command && gap >= DoubleCopy.burst && now - commandAt <= 0.3 }
+        // 選ぶだけでコピーするアプリ (ターミナルなど) のあとに 1 回押しただけのときは、数えない
+        return twice(now) || (f.command && (presses.last ?? -9) > f.at)
+    }
+
+    private func twice(_ now: Double) -> Bool {
+        let p = presses.suffix(2)
+        return p.count == 2 && p.last! - p.first! <= DoubleCopy.window
+    }
+
+    private mutating func stop(_ fire: Bool) -> Bool {
+        first = nil
+        second = nil
+        presses = []
+        muted = true
+        return fire
+    }
+}
+
+/// 上の見分けを、ふだんは 0.1 秒・Command が押されている間は 0.03 秒の間隔で動かす (Mac には、コピーがあったという通知が無い)
+final class CopyWatcher {
+    typealias State = (command: Bool, copies: Int, key: Bool)
+    var read: () -> State = {
+        let flags = CGEventSource.flagsState(.combinedSessionState)
+        return (flags.contains(.maskCommand) && flags.isDisjoint(with: [.maskShift, .maskControl, .maskAlternate]),
+                NSPasteboard.general.changeCount, CGEventSource.keyState(.combinedSessionState, key: CGKeyCode(kVK_ANSI_C)))
+    }
+    private let fire: () -> Void
+    private var logic = DoubleCopy()
+    private var turn = 0
+    private var awake: NSObjectProtocol?
+
+    init(fire: @escaping () -> Void) { self.fire = fire }
+
+    static var wanted: Bool { readJSON(settingsURL)["double_copy"] as? Bool ?? true }
+
+    static func save(_ on: Bool) throws {
+        var d = readJSON(settingsURL)
+        d["double_copy"] = on
+        try writeJSON(settingsURL, d)
+    }
+
+    func run(_ on: Bool) {
+        turn += 1   // 前に動かした分は、次の回で止まる
+        if let a = awake { ProcessInfo.processInfo.endActivity(a) }
+        awake = nil
+        guard on else { return }
+        logic = DoubleCopy()
+        // 画面の無いアプリは、しばらくすると間隔を延ばされる (App Nap)。Mac のスリープは妨げない
+        awake = ProcessInfo.processInfo.beginActivity(options: .userInitiatedAllowingIdleSystemSleep, reason: "Command + C の 2 回押しを待つ")
+        step(turn)
+    }
+
+    private func step(_ t: Int) {
+        guard t == turn else { return }
+        let s = read()
+        if logic.tick(now: ProcessInfo.processInfo.systemUptime, command: s.command, copies: s.copies, key: s.key) { fire() }
+        DispatchQueue.main.asyncAfter(deadline: .now() + (s.command || logic.busy ? 0.03 : 0.1)) { [weak self] in self?.step(t) }
+    }
+}
+
 // MARK: - 画面の部品
 
 func label(_ text: String, size: CGFloat = 13, bold: Bool = false, color: NSColor = .labelColor, width: CGFloat = 520) -> NSTextField {
@@ -235,12 +352,13 @@ func menuIcon(width: CGFloat = 19) -> NSImage {
     return img
 }
 
-/// 設定画面: いまのキー・キーを変える・はじめのキーに戻す・試してみる・外す
+/// 設定画面: いまのキー・Command + C を 2 回・キーを変える・はじめのキーに戻す・試してみる・外す
 final class SettingsWindow: NSObject, NSWindowDelegate {
     let window = NSWindow(contentRect: .zero, styleMask: [.titled, .closable], backing: .buffered, defer: false)
     private let header = label("入れました。", size: 18, bold: true, color: okColor)
     private let keyLabel = label("", size: 28, bold: true)
     private let status = label(" ")
+    let double = NSButton(checkboxWithTitle: "Command を押したまま C を 2 回押しても開く (コピーを続けて 2 回)", target: nil, action: #selector(changeDouble))
     private var capturing = false
     private var monitor: Any?
     private unowned let owner: Resident
@@ -258,21 +376,24 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
         let remove = button("この Mac から外す", #selector(uninstall))
         let close = button("閉じる", #selector(closeWindow))
         close.keyEquivalent = "\r"
+        double.target = self
+        double.state = CopyWatcher.wanted ? .on : .off
         let bottom = NSStackView(views: [remove, NSView(), close])
         bottom.distribution = .fill
         let mark = NSImageView(image: menuIcon(width: 30))
         mark.contentTintColor = .labelColor
-        let guide = NSStackView(views: [mark, label("この画面は、画面の右上にある、このマークを押すと出せます。\n見当たらないときは、Command + スペース を押して「パスを開く」と入れてください。")])
+        let guide = NSStackView(views: [mark, label("この画面は、画面の右上にある、このマークを押すと出せます。\n見当たらないときは、Command + スペース を押して「パスを開く」と入れてください。", width: 470)])
         guide.spacing = 12
         let stack = NSStackView(views: [
             header, label("いまのキー"), keyLabel,
-            label("パスをコピーして、このキーを押すと、そのフォルダが開きます。"),
+            label("パスをコピーして、このキーを押すと、そのフォルダが開きます。"), double,
             NSStackView(views: [change, reset, tryIt]), status, guide, bottom])
         stack.orientation = .vertical
         stack.alignment = .leading
         stack.spacing = 10
         stack.setCustomSpacing(20, after: guide)
         stack.edgeInsets = NSEdgeInsets(top: 20, left: 24, bottom: 20, right: 24)
+        stack.widthAnchor.constraint(equalToConstant: 568).isActive = true  // 中身 520 と左右の余白
         status.heightAnchor.constraint(greaterThanOrEqualToConstant: 52).isActive = true
         bottom.widthAnchor.constraint(equalToConstant: 520).isActive = true
         window.contentView = stack
@@ -303,6 +424,18 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
     func say(_ text: String, ok: Bool = false) {
         status.stringValue = text.isEmpty ? " " : text
         status.textColor = ok ? okColor : .systemRed
+    }
+
+    @objc func changeDouble() {
+        stopCapture()
+        let on = double.state == .on
+        do { try CopyWatcher.save(on) } catch {
+            double.state = on ? .off : .on
+            return say("設定を保存できませんでした。もう一度やり直してください。")
+        }
+        if !testing { owner.copies.run(on) }
+        say(on ? "Command + C を 2 回続けて押しても開くようにしました。"
+               : "Command + C を 2 回押しても開かないようにしました。\n\(owner.hotkey.label) では、これまでどおり開きます。", ok: true)
     }
 
     @objc func startCapture() {
@@ -499,18 +632,24 @@ final class Opener {
     private var chooser: Chooser?
     private var notice: Notice?
     private var watchdog: DispatchWorkItem?
+    private var quiet = false        // 2 回押しの分を、まだ画面を出さずに探している間
+    private var waiting: String?     // その間にキーが押されたときの、開く文字
     private let settings: () -> Void
     private let limit = testing ? Double(env["PATHOPEN_LIMIT"] ?? "") ?? 120 : 120
 
     init(settings: @escaping () -> Void) { self.settings = settings }
 
-    func open(_ text: String) {
+    /// quick: Command + C の 2 回押しから。パスに見えない文字なら何もしない (JS の worth)
+    func open(_ text: String, quick: Bool = false) {
         if process != nil {  // 動いている間にもう一度押されたら、一覧を前に出すだけ
-            if let c = chooser { bringToFront(c.panel) }
+            if quick { return }
+            if let c = chooser { bringToFront(c.panel) } else if quiet { waiting = text }
             return
         }
-        notice?.panel.close()
-        notice = nil
+        if quick && (text.isEmpty || text.utf8.count > 8000) { return }  // 長い文は、文書をコピーしただけ (細かい線引きは JS の worth)
+        quiet = quick
+        waiting = nil
+        if !quick { closeNotice() }
         guard let js = Bundle.main.url(forResource: "path_open_mac", withExtension: "js") else { return broken() }
         let p = Process(), input = Pipe(), output = Pipe()
         p.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
@@ -530,6 +669,8 @@ final class Opener {
                 return self.tell("時間がかかったので、探すのを止めました。\n\nもう一度キーを押してください。つながっていない共有サーバーやディスクがあると、時間がかかることがあります。")
             }
             let list = lock.sync { alerts }
+            if quick && p.terminationStatus == 0 { self.closeNotice() }
+            if let t = self.waiting, list.isEmpty, p.terminationStatus != 0 { return self.open(t) }  // 黙って終わったので、キーの分をあらためて探す
             // 0 = 開いた / 4 = 見つからない・閉じた / 5 = 本体が自分で知らせたエラー。それ以外は動かせなかった
             if !list.isEmpty { self.tell(list.joined(separator: "\n\n")) } else if ![0, 4, 5].contains(p.terminationStatus) { self.broken() }
         }
@@ -542,7 +683,7 @@ final class Opener {
         process = p
         watch(p, finish)
         DispatchQueue.global().async {
-            Opener.send(input.fileHandleForWriting, ["text": text])
+            Opener.send(input.fileHandleForWriting, ["text": text, "quick": quick])
             var buffer = Data()
             while true {
                 let d = output.fileHandleForReading.availableData
@@ -580,13 +721,20 @@ final class Opener {
     private func choose(_ o: [String: Any], done: @escaping (Int) -> Void) {
         let rows = o["rows"] as? [String] ?? []
         if testing { return done(0) }
+        waiting = nil
         let c = Chooser(raw: o["raw"] as? String ?? "", rows: rows, settings: settings) { [weak self] i in self?.chooser = nil; done(i) }
         chooser = c
         c.show()
     }
 
+    private func closeNotice() {
+        notice?.panel.close()
+        notice = nil
+    }
+
     private func tell(_ text: String) {
         if testing { print("[知らせ] \(text)"); fflush(stdout); return }
+        closeNotice()
         let n = Notice(text, settings: settings)
         notice = n
         bringToFront(n.panel)
@@ -609,6 +757,7 @@ final class Opener {
 final class Resident: NSObject, NSApplicationDelegate {
     var hotkey = Hotkey.load()
     lazy var listener = KeyListener { [weak self] in self?.openClipboard() }
+    lazy var copies = CopyWatcher { [weak self] in self?.openCopied() }
     lazy var settingsWindow = SettingsWindow(owner: self)
     lazy var opener = Opener { [weak self] in self?.showSettings() }
     private var item: NSStatusItem?
@@ -624,7 +773,10 @@ final class Resident: NSObject, NSApplicationDelegate {
         if !testing { makeMenu() }
         let center = DistributedNotificationCenter.default()
         center.addObserver(self, selector: #selector(showSettings), name: showName, object: nil, suspensionBehavior: .deliverImmediately)
-        if testing { center.addObserver(self, selector: #selector(openClipboard), name: fireName, object: nil, suspensionBehavior: .deliverImmediately) }
+        if testing {
+            center.addObserver(self, selector: #selector(openClipboard), name: fireName, object: nil, suspensionBehavior: .deliverImmediately)
+            center.addObserver(self, selector: #selector(openCopied), name: copyName, object: nil, suspensionBehavior: .deliverImmediately)
+        } else { copies.run(CopyWatcher.wanted) }  // 試験では動かさない (Mac を使っている人のコピーに反応しないように)
         writeStatus()
         watchApp()
         if !ok || fm.fileExists(atPath: welcomeURL.path) { showSettings() }
@@ -668,8 +820,11 @@ final class Resident: NSObject, NSApplicationDelegate {
         settingsWindow.show(welcome: welcome, note: listener.active ? "" : busyNote)
     }
 
-    @objc func openClipboard() {
-        opener.open(testing ? env["PATH_OPEN_TEXT"] ?? "" : NSPasteboard.general.string(forType: .string) ?? "")
+    @objc func openClipboard() { opener.open(copied()) }
+    @objc func openCopied() { opener.open(copied(), quick: true) }
+
+    private func copied() -> String {
+        testing ? env["PATH_OPEN_TEXT"] ?? "" : NSPasteboard.general.string(forType: .string) ?? ""
     }
 
     private func makeMenu() {
@@ -692,7 +847,7 @@ final class Resident: NSObject, NSApplicationDelegate {
     }
 
     @objc private func quit() {
-        if ask("パスを開く を終了しますか？", info: "終了すると、キーを押しても開かなくなります。Command + スペース で「パスを開く」を開くか、次に Mac を起動すると、また使えるようになります。", buttons: ["やめる", "終了"]) == 1 { exit(0) }
+        if ask("パスを開く を終了しますか？", info: "終了すると、キーや Command + C の 2 回押しで開かなくなります。Command + スペース で「パスを開く」を開くか、次に Mac を起動すると、また使えるようになります。", buttons: ["やめる", "終了"]) == 1 { exit(0) }
     }
 
     /// キーを変える。だめなら理由を返し、前のキーのままにする
@@ -869,6 +1024,58 @@ func selfTest(_ dir: String) -> Int32 {
     k.unregister()
     check("外せば、また登録できる", k2.register(hk))
     k2.unregister()
+    // 2 回押しの見分け: 押した時刻の並びを、0.03 秒ごとに見たときの動きで再現する。keys: C の (押した時刻, 離した時刻)
+    func opens(_ keys: [(Double, Double)], copies: [Double], command: [(Double, Double)] = [(0.9, 3)], readable: Bool = true) -> Int {
+        var d = DoubleCopy(), fired = 0, t = 0.0
+        while t < 4 {
+            let on = { (r: [(Double, Double)]) in r.contains { $0.0 <= t && t < $0.1 } }
+            if d.tick(now: t, command: on(command), copies: 7 + copies.filter { $0 <= t }.count, key: readable && on(keys)) { fired += 1 }
+            t += 0.03
+        }
+        return fired
+    }
+    let held = stride(from: 1.4, to: 2.2, by: 0.09).map { $0 }   // 押しっぱなしで続くコピー
+    let cases: [(String, Int, [(Double, Double)], [Double], [(Double, Double)])] = [
+        ("2 回", 1, [(1, 1.08), (1.2, 1.28)], [1.02, 1.22], [(0.9, 3)]),
+        ("Command ごと 2 回", 1, [(1, 1.08), (1.3, 1.38)], [1.02, 1.32], [(0.9, 1.1), (1.22, 1.5)]),
+        ("ゆっくり 2 回", 1, [(1, 1.1), (1.5, 1.6)], [1.02, 1.52], [(0.9, 3)]),
+        ("3 回", 1, [(1, 1.08), (1.2, 1.28), (1.4, 1.48)], [1.02, 1.22, 1.42], [(0.9, 3)]),
+        ("1 回で何度も書き込むアプリで 2 回", 1, [(1, 1.08), (1.25, 1.33)], [1.02, 1.06, 1.27, 1.31], [(0.9, 3)]),
+        ("1 回", 0, [(1, 1.08)], [1.02], [(0.9, 3)]),
+        ("間が空いた 2 回", 0, [(1, 1.08), (2, 2.08)], [1.02, 2.02], [(0.9, 3)]),
+        ("押しっぱなし", 0, [(1, 2.2)], [1.02] + held, [(0.9, 3)]),
+        ("マウスのメニューから 2 回", 0, [], [1, 1.3], []),
+        ("2 回目は C だけ (文字の入力)", 0, [(1, 1.08), (1.5, 1.58)], [1.02], [(0.9, 1.1)]),
+    ]
+    for (name, want, keys, copies, command) in cases {
+        for readable in [true, false] {
+            let got = opens(keys, copies: copies, command: command, readable: readable)
+            check("2 回押し: \(name)\(readable ? "" : " (C のキーを読めない Mac)")", got == want)
+        }
+    }
+    check("2 回押し: コピーの遅いアプリ", opens([(1, 1.08), (1.2, 1.28)], copies: [1.35, 1.55]) == 1)
+    check("2 回押し: 1 回のコピーを、間を空けて 2 度書き込むアプリ", opens([(1, 1.08)], copies: [1.02, 1.3]) == 0)
+    for readable in [true, false] {
+        let name = readable ? "" : " (C のキーを読めない Mac)"
+        check("2 回押し: 選ぶだけでコピーするアプリのあとに 1 回\(name)", opens([(1.4, 1.48)], copies: [1, 1.42], command: [(1.33, 1.6)], readable: readable) == 0)
+        check("2 回押し: 選ぶだけでコピーするアプリのあとに 2 回\(name)", opens([(1.4, 1.48), (1.62, 1.7)], copies: [1, 1.42, 1.64], command: [(1.33, 2)], readable: readable) == 1)
+    }
+    check("2 回押し: 2 回したあと、もう 1 組", opens([(1, 1.08), (1.2, 1.28), (2.6, 2.68), (2.8, 2.88)], copies: [1.02, 1.22, 2.62, 2.82], command: [(0.9, 3)]) == 2)
+    check("2 回押し: 切り取りのあとにコピーを 1 回", opens([(0.1, 0.18), (2.4, 2.48)], copies: [0.12, 2, 2.42], command: [(0, 3)]) == 0)
+    let board = NSPasteboard(name: .init("pathopen.selftest")), t0 = ProcessInfo.processInfo.systemUptime   // 自分だけのクリップボード
+    var times = [0.3, 0.5], count = 0
+    let w = CopyWatcher { count += 1 }
+    w.read = {
+        let t = ProcessInfo.processInfo.systemUptime - t0
+        if let x = times.first, t >= x { times.removeFirst(); board.clearContents(); board.setString("x", forType: .string) }
+        return (t > 0.2 && t < 1, board.changeCount, (t >= 0.28 && t < 0.36) || (t >= 0.48 && t < 0.56))
+    }
+    w.run(true)
+    RunLoop.main.run(until: Date(timeIntervalSinceNow: 1.5))
+    check("2 回押し: 本物のタイマーとクリップボードで 1 度だけ動く", count == 1)
+    w.run(false)
+    board.releaseGlobally()
+    _ = CopyWatcher { }.read()   // 本物の読み取りが落ちないこと (値は見ない)
     let r = Resident()
     func shot(_ v: NSView, _ name: String) {
         v.layoutSubtreeIfNeeded()
@@ -890,6 +1097,11 @@ func selfTest(_ dir: String) -> Int32 {
     s.captured(Hotkey(text: "Control+Option+Shift+F8")!)
     check("画面からキーを変えられる", r.hotkey.text == "Control+Option+Shift+F8" && Hotkey.load() == r.hotkey)
     shot(s.window.contentView!, "settings_changed")
+    check("2 回押しは、はじめは使う", CopyWatcher.wanted && s.double.state == .on)
+    s.double.state = .off
+    s.changeDouble()
+    check("画面から 2 回押しを切れる (キーの設定は残る)", !CopyWatcher.wanted && Hotkey.load().text == "Control+Option+Shift+F8")
+    shot(s.window.contentView!, "settings_double_off")
     _ = k.register(r.hotkey)  // ほかのソフトが使っている状態にする
     r.listener.unregister()
     s.tryOut()

@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 
+import gc
 import os
 import sys
 import tempfile
@@ -202,6 +203,7 @@ class ResidentTest(unittest.TestCase):
 
     # --- 設定画面
     def test_98_settings_reset_during_capture_and_apply_error(self):
+        self.addCleanup(gc.collect)  # 画面の部品を、作ったスレッドで片付ける
         w = st.SettingsWindow(st.DEFAULT_HOTKEY, lambda hk: "", lambda: "", show=False)
         try:
             w.start_capture()
@@ -214,6 +216,7 @@ class ResidentTest(unittest.TestCase):
         def broken(_hk):
             raise PermissionError("書けない")
 
+        self.addCleanup(gc.collect)  # 画面の部品を、作ったスレッドで片付ける
         w = st.SettingsWindow(st.DEFAULT_HOTKEY, broken, lambda: "", show=False)
         try:
             w.set_key(st.parse("Ctrl+Alt+P"))

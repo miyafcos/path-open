@@ -14,6 +14,7 @@ from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+import path_open_double as dbl  # noqa: E402
 import path_open_fs as fs  # noqa: E402
 import path_open_resolver as rs  # noqa: E402
 
@@ -68,7 +69,12 @@ def main() -> int:
                 why = check(case, rs.resolve(case["text"], roots=roots), root)
                 print(("NG " if why else "ok ") + case["id"] + (f"  {why}" if why else ""))
                 failed += bool(why)
-    print(f"{len(data['cases']) - failed}/{len(data['cases'])} 件合格")
+    for text, want in data["worth"]:  # コピーの 2 回押しで、パスとして扱うか
+        if dbl.worth(text) != want:
+            print(f"NG worth {text[:40]!r} が {dbl.worth(text)} (期待 {want})")
+            failed += 1
+    total = len(data["cases"]) + len(data["worth"])
+    print(f"{total - failed}/{total} 件合格")
     return 1 if failed else 0
 
 

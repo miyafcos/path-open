@@ -1,6 +1,7 @@
 """使いやすさの部分のテスト (デスクトップの入口・試してみる・一覧からの設定)。画面は隠したまま作り、クリップボードには書かない。"""
 from __future__ import annotations
 
+import gc
 import os
 import sys
 import tempfile
@@ -63,6 +64,7 @@ class Desktop(unittest.TestCase):
 
 class Window(unittest.TestCase):
     def window(self, **kw):
+        self.addCleanup(gc.collect)  # 画面の部品を、作ったスレッドで片付ける
         w = st.SettingsWindow(st.DEFAULT_HOTKEY, lambda hk: "", lambda: "", show=False, **kw)
         self.addCleanup(w.root.destroy)
         return w
@@ -121,6 +123,7 @@ class Window(unittest.TestCase):
     def test_settings_button_in_the_list(self):
         import tkinter as tk
 
+        self.addCleanup(gc.collect)  # 画面の部品を、作ったスレッドで片付ける
         called, real = [], tk.Tk
 
         def hidden():

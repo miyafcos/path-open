@@ -5,7 +5,8 @@
 //   --resolve "文字"           候補を JSON で出すだけ (開かない・画面も出さない)
 //   --roots                    自動で見つけた探す場所と起点を JSON で出す
 //   --open "文字"              クリップボードの代わりに、渡した文字で 1 回だけ開く
-//   --host                     パスを開く.app から動かすときの入口。標準入力の 1 行目 {"text": "…"} を開く文字にし、
+//   --worth "文字"             Command + C の 2 回押しのときに、パスとして扱うか (0〜2。worth を参照) を出すだけ
+//   --host                     パスを開く.app から動かすときの入口。標準入力の 1 行目 {"text": "…", "quick": 2 回押しか} を開く文字にし、
 //                              画面は自分で出さず「@UI {…}」の行で app に頼む (一覧の答えは {"pick": 番号} の 1 行で受け取る)
 //   --golden テスト.json 作業フォルダ   共通テストを流して合否を出す (終了値 0 = 全件合格)
 //   --dry-run (または環境変数 PATH_OPEN_DRY=1)
@@ -746,6 +747,28 @@ function parseVariants(text, known) {
   });
   out.slice().forEach(function (p) { cutVariants(p, known).forEach(add); });
   return out.slice(0, MAX_VARIANTS);
+}
+
+// はっきりパスと分かる書き方: ドライブ (「A:￥1,000」は金額)・共有サーバー (数式の「1\\2\\3」は違う)・file: や Dropbox の URL・Mac のパス。
+// Windows 版 (path_open_double.py の SURE_RE) と同じにする
+var SURE_RE = new RegExp([
+  '(?:^|[^A-Za-z])[A-Za-z]:(?:[\\\\/＼／](?![A-Za-z]+\\{)|[¥￥](?![0-9０-９]{1,3}[,，][0-9０-９]{3}|[0-9０-９]+(?:円|[\\s、。)）」』/／]|$)))',
+  '(?:^|[^A-Za-z0-9\\\\{}&$)\\]])(?:\\\\\\\\|¥¥|￥￥)(?:wsl\\$|(?![0-9]+[\\\\¥￥])[A-Za-z0-9\u3041-\u30ff\u3005\u4e00-\u9fff][A-Za-z0-9\u3041-\u30ff\u3005\u4e00-\u9fff._-]+)[\\\\¥￥](?![^\\\\¥￥\\n]*[{}])[^\\s\\\\¥￥]',
+  '(?:^|[^A-Za-z])(?:file|smb|cifs)://',
+  'https?://(?:www\\.)?dropbox\\.com/home',
+  '(?:^|[^A-Za-z0-9._~/\\\\-])(?:/(?:Users|Volumes)/|~/)\\S'].join('|'), 'im');
+
+// 2 回コピーされた文字を、パスとして扱ってよいか。0: 何もしない・1: パスかもしれない (「国語/数学」も「数学/13_進行マップ」も入る。
+// 書かれた階層が 2 つ以上見つかったときだけ出す)・2: はっきりパスと分かる書き方 (見つからないときも知らせる)。
+// Windows 版の path_open_double.py の worth と同じ (共通テスト golden_cases.json の worth)。Mac だけは、「/Applications」のような 1 階層の絶対パスも 1 にする
+var QUICK_MAX_TEXT = 1000;   // これより長い文は、文書をコピーしただけとみなす (キーを押せば開ける)
+function worth(text) {
+  if (Array.from(text).length > QUICK_MAX_TEXT) return 0;
+  var forms = parseVariants(text).filter(function (p) { return p.pathlike && !p.cut; });
+  if (forms.length && SURE_RE.test(text)) return 2;
+  return forms.some(function (p) {
+    return (p.comps.length >= 2 || p.abs) && p.comps.some(function (c) { return !/^[0-9０-９]+$/.test(c); });   // 「2026/12/19」は日付
+  }) ? 1 : 0;
 }
 
 // ---------------------------------------------------------------- ファイルシステム
@@ -1653,6 +1676,9 @@ function resolve(text, roots, total) {
     if (sure.length) {
       var full = fuller(p, sure, roots, clock, firm, pool);
       p = full[0]; sure = full[1];
+      if (!p.pathlike && variants.some(function (v) { return v.pathlike; })) {   // 「担当/期限」の下の行の「数学」など
+        sure.forEach(function (c) { hold(c, 'パスらしい行は、ほかにある'); });
+      }
       var extra = fromOtherLines(p, variants, roots, clock, sure, firm);
       extra.forEach(function (c) { hold(c, '別の行にも別の場所が書いてある'); });
       if (extra.length) sure.forEach(function (c) { hold(c, '別の行にも別の場所が書いてある'); });
@@ -2027,7 +2053,8 @@ function describe(c) {
 }
 
 // dry: 開く・画面を出す操作をせず、起こす操作を JSON で表示する
-function handle(text, ctx, dry) {
+// quick: Command + C の 2 回押しで呼ばれたときの worth の値。1 (パスかもしれない) なら、書かれた階層が 2 つ以上見つかったときだけ画面を出す
+function handle(text, ctx, dry, quick) {
   var t0 = Date.now();
   var digest = textDigest(text);
   function report(status, extra) {
@@ -2049,7 +2076,7 @@ function handle(text, ctx, dry) {
   var kinds = cands.map(function (c) { return c.kind + ':' + c.score; });
   if (!cands.length) {
     log('not_found', {text: digest, elapsed: elapsed, dry: dry});
-    if (!dry) message('このパスは見つかりませんでした。\n\n' + short(text, 300));
+    if (!dry && quick !== 1) message('このパスは見つかりませんでした。\n\n' + short(text, 300));
     report('not_found', {alert: 'このパスは見つかりませんでした。', elapsed: elapsed});
     return 'not_found';
   }
@@ -2062,6 +2089,10 @@ function handle(text, ctx, dry) {
     }
     log('opened', {text: digest, path: cands[0].path, kinds: kinds, elapsed: elapsed, dry: dry});
     return 'opened';
+  }
+  if (!dry && quick === 1 && !cands.some(function (c) { return c.depth >= 2 && c.kind !== 'partial'; })) {
+    log('ambiguous', {text: digest, kinds: kinds, cands: paths, elapsed: elapsed});
+    return 'ambiguous';
   }
   if (dry) {
     log('ambiguous', {text: digest, kinds: kinds, cands: paths, elapsed: elapsed, dry: true});
@@ -2128,7 +2159,14 @@ function golden(jsonPath, workDir) {
     out((why ? 'NG ' : 'ok ') + c.id + (why ? '  ' + why : ''));
     if (why) failed++;
   });
-  out((data.cases.length - failed) + '/' + data.cases.length + ' 件合格');
+  data.worth.forEach(function (t) {
+    var got = worth(t[0]);
+    if (got === t[1]) return;
+    out('NG worth ' + JSON.stringify(t[0]) + ' が ' + got + ' (期待 ' + t[1] + ')');
+    failed++;
+  });
+  var total = data.cases.length + data.worth.length;
+  out((total - failed) + '/' + total + ' 件合格');
   return failed ? 1 : 0;
 }
 
@@ -2233,6 +2271,7 @@ function main(argv) {
     if (argv.length < 3) { out('使い方: --golden <golden_cases.json> <一時フォルダ>'); return 2; }
     return golden(argv[1], argv[2]);
   }
+  if (cmd === '--worth') { out(String(worth(argv[1] || ''))); return 0; }
   if (cmd === '--roots') {
     var dr = start();
     out(JSON.stringify({roots: dr.roots.map(function (r) { return {path: r[0], strong: r[1]}; }),
@@ -2254,15 +2293,20 @@ function main(argv) {
     if (dry) out(JSON.stringify({dry: true, status: 'busy'}));
     return 0;
   }
-  var text;
+  var text, quick = 0;
   if (cmd === '--host') {
     HOST = true;
-    text = String(readHostLine().text || '');
+    var asked = readHostLine();
+    text = String(asked.text || '');
+    if (asked.quick) {
+      quick = worth(text);
+      if (!quick) return 4;   // パスに見えない文字を 2 回コピーしただけ。フォルダも見に行かない (許可の画面を出さない)
+    }
   } else if (cmd === '--open') text = argv[1] || '';
   else if (dry && envGet('PATH_OPEN_TEXT')) text = envGet('PATH_OPEN_TEXT');
   else text = readClipboard();
   var ctx = start();
-  var st = handle(text, ctx, dry);
+  var st = handle(text, ctx, dry, quick);
   return (st === 'opened' || st === 'picked' || dry) ? 0 : 4;
 }
 
@@ -2284,7 +2328,7 @@ function run(argv) {
     log('error', {trace: String(e && e.stack ? e.stack : e).slice(-2000)});
     out('エラー: ' + e);
     errOut('エラー: ' + (e && e.stack ? e.stack : e));
-    if (envGet('PATH_OPEN_DRY') !== '1' && argv.indexOf('--dry-run') < 0 && !(argv[0] || '').match(/^--(golden|roots|resolve)$/)) {
+    if (envGet('PATH_OPEN_DRY') !== '1' && argv.indexOf('--dry-run') < 0 && !(argv[0] || '').match(/^--(golden|roots|resolve|worth)$/)) {
       try { message('うまく動きませんでした。\n\nもう一度試してください。くり返し出るときは、渡してくれた人に伝えてください。(記録: ~/Library/Logs/PathOpen.log)'); } catch (e2) { /* 出せなくてもよい */ }
     }
     code = EXIT_HANDLED_ERROR;   // 本体が自分でエラーを記録して知らせた。app は、これと 0・4 以外のとき (動かせなかったとき) だけ「うまく動きませんでした」と出す

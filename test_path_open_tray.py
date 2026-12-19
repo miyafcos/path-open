@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 
+import gc
 import os
 import sys
 import unittest
@@ -150,10 +151,12 @@ class AppTest(unittest.TestCase):
     def test_menu_of_the_app(self):
         with mock.patch.object(po, "Tray") as tray:
             po._tray()
-        tip, _icon, exe, items, click, _log = tray.call_args[0]
+        tip, _icon, exe, items, click, _log, copied = tray.call_args[0]
         self.assertIn(po.HOTKEY.label, tip)
         self.assertEqual(exe, sys.executable)
         self.assertIs(click, po.show_settings)
+        self.assertIsInstance(copied.__self__, po.dbl.DoubleCopy)  # コピーの知らせを、2 回押しの見分けに渡す
+        self.assertIs(copied.__self__.fire, po._fire)
         self.assertEqual([f for _t, f in items], [po._fire, po.show_settings, None, po._ask_quit])
 
     def test_quit_asks_first(self):
@@ -167,6 +170,7 @@ class AppTest(unittest.TestCase):
         msg.assert_not_called()
 
     def test_settings_tell_where_the_icon_is(self):
+        self.addCleanup(gc.collect)  # 画面の部品を、作ったスレッドで片付ける
         w = st.SettingsWindow(st.DEFAULT_HOTKEY, lambda hk: "", lambda: "", show=False)
         try:
             self.assertTrue(w.icon.width())
@@ -177,6 +181,7 @@ class AppTest(unittest.TestCase):
 
     def test_settings_do_not_point_to_a_missing_icon(self):
         ready = False  # キーをほかのソフトが使っていて、アイコンも出ていない
+        self.addCleanup(gc.collect)  # 画面の部品を、作ったスレッドで片付ける
         w = st.SettingsWindow(st.DEFAULT_HOTKEY, lambda hk: "", lambda: "", note="動いていません", show=False, ready=lambda: ready)
         try:
             self.assertFalse(w.guide.cget("image"))

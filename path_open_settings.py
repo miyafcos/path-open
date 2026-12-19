@@ -1,7 +1,8 @@
 """path_open のキーの設定と設定画面 (Windows)。
 
 キーは %LOCALAPPDATA%\\PathOpen\\settings.json に {"hotkey": "Ctrl+Alt+O"} の形で保存する
-(同じファイルの "servers" は、つないでよいと選ばれた共有サーバー。path_open_servers.py)。
+(同じファイルの "double_copy" は、Ctrl + C を 2 回続けて押しても開くか。無ければ開く。"servers" は、つないでよいと選ばれた
+共有サーバー。path_open_servers.py)。
 設定画面は、いまのキーを大きく見せ、「キーを変える」を押したあとに押されたキーの組み合わせをそのまま拾う。
 使えるキー: Ctrl・Alt・Shift・Win のうち 2 つ以上 (Ctrl か Alt を含む) + 英字・数字・F1〜F12。
 Ctrl+C のような 1 つだけの組み合わせは、コピーなどの普段の操作を奪うので使わせない。
@@ -88,6 +89,18 @@ def parse(text: str) -> Hotkey | None:
 DEFAULT_HOTKEY = parse(DEFAULT_HOTKEY_TEXT)
 
 
+def load_double(path: Path) -> bool:
+    """Ctrl + C を 2 回続けて押しても開くか (はじめは開く)。"""
+    for _ in range(5):
+        try:
+            return json.loads(path.read_text(encoding="utf-8-sig")).get("double_copy") is not False
+        except (FileNotFoundError, ValueError, AttributeError):  # 無い・中身が壊れている
+            return True
+        except OSError:  # 設定画面が書き換えている途中
+            time.sleep(0.05)
+    return False  # 切ってあるかもしれないのに、開かない
+
+
 def load_hotkey(path: Path) -> Hotkey:
     try:
         data = json.loads(path.read_text(encoding="utf-8-sig"))
@@ -111,7 +124,14 @@ def save_value(path: Path, name: str, value) -> None:
     data[name] = value
     tmp = path.with_suffix(".json.tmp")
     tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
-    os.replace(tmp, path)
+    for left in range(9, -1, -1):
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError:  # 常駐が読んでいる途中
+            if not left:
+                raise
+            time.sleep(0.05)
 
 
 def try_register(hk: Hotkey) -> bool:
@@ -216,10 +236,11 @@ def write_clipboard(text: str) -> bool:
 
 
 class SettingsWindow:
-    """いまのキー・キーを変える・はじめのキーに戻す・試してみる・この PC から外す・閉じる。"""
+    """いまのキー・Ctrl + C を 2 回・キーを変える・はじめのキーに戻す・試してみる・この PC から外す・閉じる。"""
 
     def __init__(self, current: Hotkey, apply: Callable[[Hotkey], str], uninstall: Callable[[], str],
-                 header: str = "", note: str = "", show: bool = True, ready: Callable[[], bool] = lambda: True):
+                 header: str = "", note: str = "", show: bool = True, ready: Callable[[], bool] = lambda: True,
+                 double: bool = True, set_double: Callable[[bool], None] = lambda on: None):
         import tkinter as tk
 
         self.tk = tk
@@ -244,7 +265,10 @@ class SettingsWindow:
         self.key_label = tk.Label(root, text=current.label, font=(FONT, 22, "bold"), bg=BG)
         self.key_label.pack(anchor="w", **pad)
         tk.Label(root, text="パスをコピーして、このキーを押すと、そのフォルダが開きます。",
-                 font=(FONT, 11), bg=BG, justify="left").pack(anchor="w", pady=(4, 12), **pad)
+                 font=(FONT, 11), bg=BG, justify="left").pack(anchor="w", pady=(4, 0), **pad)
+        self.set_double, self.double = set_double, tk.BooleanVar(root, double)
+        tk.Checkbutton(root, text="Ctrl を押したまま C を 2 回押しても開く (コピーを続けて 2 回)", font=(FONT, 11), bg=BG,
+                       activebackground=BG, variable=self.double, command=self.change_double).pack(anchor="w", pady=(4, 12), padx=20)
         row = tk.Frame(root, bg=BG)
         row.pack(anchor="w", **pad)
         self.change_btn = tk.Button(row, text="キーを変える", font=(FONT, 11), width=14, command=self.start_capture)
@@ -290,6 +314,19 @@ class SettingsWindow:
 
     def say(self, text: str, ok: bool = False) -> None:
         self.status.config(text=text, fg="#1b6e2a" if ok else "#b00020")
+
+    def change_double(self) -> None:
+        on = self.double.get()
+        if self.capturing:
+            self.stop_capture()
+        try:
+            self.set_double(on)
+        except Exception as e:
+            self.double.set(not on)
+            self.say(f"設定を保存できませんでした ({type(e).__name__})。もう一度やり直してください。")
+            return
+        self.say("Ctrl + C を 2 回続けて押しても開くようにしました。" if on else
+                 f"Ctrl + C を 2 回押しても開かないようにしました。{self.current.label} では、これまでどおり開きます。", ok=True)
 
     def start_capture(self) -> None:
         self.capturing = True

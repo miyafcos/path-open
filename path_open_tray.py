@@ -13,6 +13,7 @@ from ctypes import wintypes as wt
 from typing import Callable
 
 WM_DESTROY, WM_CLOSE, WM_CONTEXTMENU, WM_TIMER, WM_TRAY, WM_STOP = 0x0002, 0x0010, 0x007B, 0x0113, 0x8001, 0x8002
+WM_CLIPBOARDUPDATE = 0x031D  # どこかでコピーがあった
 NIN_SELECT, NIN_KEYSELECT = 0x0400, 0x0401  # クリック・キーボードで選んだとき (バージョン 4)
 NIM_ADD, NIM_DELETE, NIM_SETVERSION = 0, 2, 4
 NIF_MESSAGE, NIF_ICON, NIF_TIP, NIF_SHOWTIP = 0x1, 0x2, 0x4, 0x80
@@ -50,7 +51,7 @@ def _api():
     u.PostMessageW.argtypes = [wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM]
     u.GetMessageW.argtypes = [ctypes.POINTER(wt.MSG), wt.HWND, wt.UINT, wt.UINT]
     u.UnregisterClassW.argtypes = [wt.LPCWSTR, wt.HINSTANCE]
-    u.DestroyWindow.argtypes = u.SetForegroundWindow.argtypes = [wt.HWND]
+    u.DestroyWindow.argtypes = u.SetForegroundWindow.argtypes = u.AddClipboardFormatListener.argtypes = [wt.HWND]
     u.SetTimer.argtypes, u.KillTimer.argtypes = [wt.HWND, ctypes.c_size_t, wt.UINT, wt.LPVOID], [wt.HWND, ctypes.c_size_t]
     u.PrivateExtractIconsW.argtypes = [wt.LPCWSTR, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.POINTER(wt.HICON),
                                        ctypes.POINTER(wt.UINT), wt.UINT, wt.UINT]
@@ -95,11 +96,13 @@ def _same_path(a: str, b: str) -> bool:
 
 
 class Tray:
-    """items: メニューの (文, 処理)。文が空なら区切り線。click: アイコンをクリックしたときの処理 (メニューでは太字になる)。"""
+    """items: メニューの (文, 処理)。文が空なら区切り線。click: アイコンをクリックしたときの処理 (メニューでは太字になる)。
+    copied: どこかでコピーがあるたびに呼ぶ処理 (path_open_double.py)。"""
 
     def __init__(self, tip: str, icon_file: str, exe: str, items: list[tuple[str, Callable[[], None] | None]],
-                 click: Callable[[], None], log: Callable[..., None]):
+                 click: Callable[[], None], log: Callable[..., None], copied: Callable[[], None] | None = None):
         self.tip, self.icon_file, self.exe, self.items, self.click, self.log = tip, icon_file, exe, items, click, log
+        self.copied = copied
         self.hwnd: int | None = None
         self.shown = False
         self._tries = VISIBLE_TRIES
@@ -133,6 +136,8 @@ class Tray:
             self.hwnd = self.u.CreateWindowExW(0, CLASS_NAME, None, 0x80000000, 0, 0, 0, 0, None, None, inst, None)  # WS_POPUP (見えない)
             if not self.hwnd:
                 raise ctypes.WinError(ctypes.get_last_error())
+            if self.copied and not self.u.AddClipboardFormatListener(self.hwnd):  # ウィンドウを消すと、登録も消える
+                self.log("clipboard_listen_failed", error=ctypes.get_last_error())
             icon, n = wt.HICON(), self.u.GetSystemMetrics(49)  # SM_CXSMICON
             self.u.PrivateExtractIconsW(self.icon_file, 0, n, n, ctypes.byref(icon), None, 1, 0)
             self._icon = icon
@@ -171,6 +176,9 @@ class Tray:
                         self.click()
                 elif event == WM_CONTEXTMENU:
                     self._menu(ctypes.c_short(wparam & 0xFFFF).value, ctypes.c_short(wparam >> 16 & 0xFFFF).value)
+                return 0
+            if msg == WM_CLIPBOARDUPDATE and self.copied:
+                self.copied()
                 return 0
             if msg == self._created:
                 self._show()

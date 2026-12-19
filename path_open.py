@@ -8,7 +8,7 @@
                                「設定 > アプリ」の一覧に載せて起動)。--yes で確認を省く
   PathOpen.exe --uninstall     常駐を止め、自動起動・スタートメニュー・デスクトップ・アプリの一覧から外す (入れたフォルダは残す)。--yes で確認を省く
   PathOpen.exe --quit          動いている常駐を止める
-  PathOpen.exe --serve         常駐してホットキーを待つ (画面の右下にアイコンを出す。クリックで設定画面)
+  PathOpen.exe --serve         常駐してホットキーと、Ctrl + C の 2 回押しを待つ (画面の右下にアイコンを出す。クリックで設定画面)
   PathOpen.exe --resolve TEXT [--out FILE]   候補を JSON で出す (開かない)
   PathOpen.exe --open TEXT     1 回だけ直して開く
   (Python から動かすときは pythonw -X utf8 path_open.py <同じ引数>)
@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import gc
 import json
 import os
 import shutil
@@ -36,19 +37,19 @@ import sys
 import threading
 import time
 import traceback
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import asdict
 from datetime import datetime
 from pathlib import Path
 
+import path_open_double as dbl
 import path_open_resolver as rs
 import path_open_servers as servers
 import path_open_settings as st
 from path_open_files import (_is_admin, _k32, _text_digest, desktop_dir, double_click_action, drop_old, enable_startup_entry,
                              make_shortcut, name_exists, read_shortcuts, register_uninstall, restore_old, same_file, stage_exe, swap_exe,
                              uninstall_registered, unregister_uninstall)
-from path_open_pick import choose, close_notices, read_clipboard
-from path_open_pick import short as _short
+from path_open_pick import choose, close_notices, message, read_clipboard, short as _short
 from path_open_resolver import Cand, dead_volumes, resolve, should_auto_open
 from path_open_tray import Tray
 
@@ -83,6 +84,7 @@ _READY = None  # 待ち受けている間だけ持つイベント (入れる側�
 _BUSY = threading.Lock()  # 1 回分の処理 (解決・一覧) が動いている間は取られている
 _ASKING = threading.Lock()  # 「終了しますか？」を出している間は取られている
 _RAISE = threading.Event()  # 処理中にもう一度押されたら、一覧を前に出す
+_QUIET, _NEXT = threading.Event(), threading.Event()  # 2 回押しの分を、まだ画面を出さずに探している間・その間にキーが押された
 LOG_PATHS = False  # 設定の log_paths が true なら、開いたパスもログに残す (ふだんは残さない)
 HOTKEY: st.Hotkey = st.DEFAULT_HOTKEY  # main で settings.json から読む
 
@@ -128,15 +130,13 @@ def _trace(n: int = 2000) -> str:
 
 
 def log(event: str, **kw) -> None:
-    try:
+    with suppress(Exception):
         LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
         if LOG_PATH.exists() and LOG_PATH.stat().st_size > LOG_MAX_BYTES:
             os.replace(LOG_PATH, LOG_PATH.with_suffix(".log.1"))
         row = {"at": datetime.now().isoformat(timespec="seconds"), "event": event, **kw}
         with LOG_PATH.open("a", encoding="utf-8") as f:
             f.write(json.dumps(row, ensure_ascii=False) + "\n")
-    except Exception:
-        pass
 
 
 # ---------------------------------------------------------------- クリップボード・開く・画面
@@ -171,20 +171,14 @@ def _launch_folder(path: str, as_dir: bool = True) -> threading.Thread:
 
 
 def open_in_explorer(c: Cand) -> None:
-    try:
+    with suppress(Exception):
         user32.AllowSetForegroundWindow(-1)
-    except Exception:
-        pass
     _launch_folder(c.path, c.is_dir)
 
 
-def message(text: str, title: str = "パスを開く", flags: int = 0x40) -> int:
-    MB_TOPMOST, MB_SETFOREGROUND = 0x40000, 0x10000
-    return user32.MessageBoxW(None, text, title, flags | MB_TOPMOST | MB_SETFOREGROUND)
-
-
-def handle(text: str, interactive: bool = True, agreed: str = "") -> str:
-    """1 回分の処理。agreed: つなぐと選ばれて探し直すときの、そのサーバー名 (ほかの場所で見つかった物は一覧で確かめる)。"""
+def handle(text: str, interactive: bool = True, agreed: str = "", quick: int = 0) -> str:
+    """1 回分の処理。agreed: つなぐと選ばれて探し直すときの、そのサーバー名 (ほかの場所で見つかった物は一覧で確かめる)。
+    quick: Ctrl + C を 2 回で呼ばれたときの dbl.worth の値。1 (パスかもしれない) なら、書かれた階層が 2 つ以上見つかったときだけ画面を出す。"""
     t0 = time.monotonic()
     digest = _text_digest(text)
     if not text.strip():
@@ -198,18 +192,23 @@ def handle(text: str, interactive: bool = True, agreed: str = "") -> str:
     found = {"text": digest, "n": len(cands), "kinds": [f"{c.kind}:{c.score}" for c in cands], "elapsed": elapsed,
              **_paths(cands=[c.path for c in cands])}
     dead = dead_volumes()
+    auto = bool(cands) and should_auto_open(cands) and (not agreed or servers.host_of(cands[0].path) == agreed)
+    silent = not interactive or (quick == 1 and not any(c.depth >= 2 and c.kind not in ("partial", "server") for c in cands))
+    if quick and (auto or not silent):
+        dbl.take_front()
+        _QUIET.clear()
     if not cands:
         log("not_found", text=digest, n_dead=len(dead), elapsed=elapsed, **_paths(dead=dead))
-        if interactive:
+        if not silent:
             extra = f"\n\n応答しなかったため探していないドライブ: {', '.join(dead)}" if dead else ""
             extra += servers.SIGN_IN_HINT if agreed else servers.REFUSED_HINT if rs.strange(rs.parse_variants(text)) else ""
             message("このパスは見つかりませんでした。\n\n" + _short(text, 300) + extra + KEY_HINT)
         return "not_found"
-    if should_auto_open(cands) and (not agreed or servers.host_of(cands[0].path) == agreed):
+    if auto:
         log("auto", **found)  # 開けたかどうかは launched・open_failed に出る
         open_in_explorer(cands[0])
         return "opened"
-    if not interactive:
+    if silent:
         log("ambiguous", **found)
         return "ambiguous"
     c = cands[0] if len(cands) == 1 and cands[0].kind == "server" else choose(cands, text, _RAISE, show_settings)
@@ -227,13 +226,20 @@ def handle(text: str, interactive: bool = True, agreed: str = "") -> str:
 
 # ---------------------------------------------------------------- 常駐
 
-def _worker() -> None:
+def _worker(text: str | None = None, quick: int = 0) -> None:
+    gc.disable()  # 一覧の画面の部品は、作ったこのスレッドで片付ける (ほかのスレッドの GC が片付けると、Tcl が常駐ごと落とす)
     try:
-        handle(read_clipboard())
+        handle(read_clipboard() if text is None else text, quick=quick)
     except Exception:
         log("error", trace=_trace())
     finally:
+        gc.collect()
+        gc.enable()
+        again = quick and _QUIET.is_set() and _NEXT.is_set()
+        _QUIET.clear()
         _BUSY.release()
+    if again:  # 2 回押しでは黙って終わったので、キーの分をあらためて探す
+        _fire()
 
 
 def is_running() -> bool:
@@ -246,12 +252,10 @@ def is_ready() -> bool:
 
 
 def _write_status(state: str) -> None:
-    try:
+    with suppress(Exception):
         STATUS_PATH.parent.mkdir(parents=True, exist_ok=True)
         STATUS_PATH.write_text(json.dumps({"state": state, "at": time.time(), "pid": os.getpid(),
                                            "hotkey": HOTKEY.text()}) + "\n", encoding="utf-8")
-    except Exception:
-        pass
 
 
 def _read_status() -> dict:
@@ -285,18 +289,18 @@ def _busy_note() -> str:
             "［キーを変える］を押して、別のキーにしてください。")
 
 
-def _fire() -> None:
-    """キーを押されたとき・右下のアイコンのメニューで選ばれたとき。"""
-    try:
+def _fire(text: str | None = None, quick: int = 0) -> None:
+    """キーを押されたとき・右下のアイコンのメニューで選ばれたとき・Ctrl + C を 2 回押されたとき (text と quick がある)。"""
+    with suppress(Exception):
         user32.AllowSetForegroundWindow(-1)
-    except Exception:
-        pass
-    # 「見つかりませんでした」などが出たままなら、閉じて次を探す
-    if _BUSY.acquire(timeout=1 if close_notices() else 0):
+    # 「見つかりませんでした」などが出たままなら、閉じて次を探す。パスか分からない文字の 2 回押し (1) では、出ている画面に触らない
+    if _BUSY.acquire(timeout=1 if quick != 1 and close_notices() else 0):
         _RAISE.clear()
-        threading.Thread(target=_worker, daemon=True).start()
-    else:
-        _RAISE.set()  # 一覧が出ていれば前に出す
+        _NEXT.clear()
+        (_QUIET.set if quick else _QUIET.clear)()
+        threading.Thread(target=_worker, args=(text, quick), daemon=True).start()
+    elif quick != 1:
+        (_NEXT if _QUIET.is_set() else _RAISE).set()  # 一覧が出ていれば前に出す
 
 
 def _ask_quit() -> None:
@@ -316,7 +320,7 @@ def _tray() -> Tray:
     icon = sys.executable if FROZEN else str(Path(__file__).with_name("path_open.ico"))
     return Tray(f"パスを開く ({HOTKEY.label})\nクリックすると設定が開きます", icon, sys.executable,
                 [(f"コピーしたパスを開く ({HOTKEY.label})", _fire), ("キーを変える・設定…", show_settings), ("", None), ("終了", _ask_quit)],
-                show_settings, log).start()
+                show_settings, log, dbl.DoubleCopy(lambda: st.load_double(SETTINGS_PATH), read_clipboard, _fire, log).copied).start()
 
 
 def serve() -> int:
@@ -330,10 +334,8 @@ def serve() -> int:
         return 0
     _QUIT = k32.CreateEventW(None, True, False, QUIT_EVENT_NAME)
     k32.ResetEvent(_QUIT)
-    try:
+    with suppress(Exception):
         ctypes.windll.shcore.SetProcessDpiAwareness(1)
-    except Exception:
-        pass
     WM_HOTKEY, WM_QUIT = 0x0312, 0x0012
     if not user32.RegisterHotKey(None, 1, HOTKEY.mods | st.MOD_NOREPEAT, HOTKEY.vk):
         log("register_failed", hotkey=HOTKEY.text(), error=kernel32.GetLastError())
@@ -714,14 +716,13 @@ def open_settings(header: str = "", note: str = "", launch: bool = True) -> int:
         note = {"ready": note, "key_busy": _busy_note(),
                 "none": "パスを開く機能が入っていません。配られた PathOpen.exe をダブルクリックして入れてください。",
                 }.get(status, "パスを開く機能が動いていません。PC を再起動してください。")
-    try:
+    with suppress(Exception):
         ctypes.windll.shcore.SetProcessDpiAwareness(1)
-    except Exception:
-        pass
     release = st.take_screen(replace=bool(header or note))
     if release:
         HOTKEY = st.load_hotkey(SETTINGS_PATH)
-        st.SettingsWindow(HOTKEY, _apply_hotkey, _uninstall_from_window, header=header, note=note, ready=is_ready).run()
+        st.SettingsWindow(HOTKEY, _apply_hotkey, _uninstall_from_window, header=header, note=note, ready=is_ready,
+                          double=st.load_double(SETTINGS_PATH), set_double=lambda on: st.save_value(SETTINGS_PATH, "double_copy", on)).run()
         release()
     return 0
 

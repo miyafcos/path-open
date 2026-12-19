@@ -15,6 +15,17 @@ kernel32 = ctypes.windll.kernel32 if os.name == "nt" else None
 
 
 def read_clipboard() -> str:
+    """コピーした文字。自分のウィンドウの名前で開く (名前なしで開くと、ほかのアプリが名前なしで書いている途中に割り込み、相手のコピーが消える)。"""
+    user32.CreateWindowExW.restype = ctypes.c_void_p
+    user32.CreateWindowExW.argtypes = [ctypes.c_uint, ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_uint] + [ctypes.c_int] * 4 + [ctypes.c_void_p] * 4
+    owner = user32.CreateWindowExW(0, "STATIC", None, 0, 0, 0, 0, 0, -3, None, None, None)  # HWND_MESSAGE: 画面に出ない
+    try:
+        return _read_text(owner)
+    finally:
+        user32.DestroyWindow(ctypes.c_void_p(owner))
+
+
+def _read_text(owner: int | None) -> str:
     CF_UNICODETEXT = 13
     user32.OpenClipboard.argtypes = [ctypes.c_void_p]
     user32.GetClipboardData.argtypes = [ctypes.c_uint]
@@ -23,7 +34,7 @@ def read_clipboard() -> str:
     kernel32.GlobalLock.restype = ctypes.c_void_p
     kernel32.GlobalUnlock.argtypes = [ctypes.c_void_p]
     for _ in range(20):
-        if user32.OpenClipboard(None):
+        if user32.OpenClipboard(owner):
             break
         time.sleep(0.05)
     else:
@@ -41,6 +52,10 @@ def read_clipboard() -> str:
             kernel32.GlobalUnlock(h)
     finally:
         user32.CloseClipboard()
+
+
+def message(text: str, title: str = "パスを開く", flags: int = 0x40) -> int:
+    return user32.MessageBoxW(None, text, title, flags | 0x50000)  # MB_TOPMOST | MB_SETFOREGROUND
 
 
 def close_notices() -> bool:

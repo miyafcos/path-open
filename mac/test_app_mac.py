@@ -95,11 +95,19 @@ def variant(name: str, build: str, broken: bool = False, stuck: bool = False) ->
     return app
 
 
-def fire(wait: float = 8) -> str:
-    """キーが押されたことにして、open に渡った引数を返す"""
+def host(text: str, quick: bool) -> tuple[int, str]:
+    """探す処理だけを、常駐と同じ渡し方で動かす。(終了値, 出た行)"""
+    env = dict(os.environ, PATH_OPEN_NOUI="1", CFFIXED_USER_HOME=str(HOME), PATH_OPEN_OPEN_BIN=str(WORK / "open.sh"))
+    r = subprocess.run(["osascript", "-l", "JavaScript", str(INST / "Contents/Resources/path_open_mac.js"), "--host"], env=env, capture_output=True,
+                       text=True, timeout=60, input=json.dumps({"text": text, "quick": quick}) + "\n")
+    return r.returncode, r.stdout.strip()
+
+
+def fire(wait: float = 8, name: str = "fire") -> str:
+    """キーが押されたこと (name="copy" なら 2 回押しがあったこと) にして、open に渡った引数を返す"""
     OPENED.write_text("")
     subprocess.run(["osascript", "-l", "JavaScript", "-e",
-                    "ObjC.import('Foundation'); $.NSDistributedNotificationCenter.defaultCenter.postNotificationNameObjectUserInfoDeliverImmediately('io.github.miyafcos.pathopen.test.fire', $(), $(), true); delay(0.3)"],
+                    "ObjC.import('Foundation'); $.NSDistributedNotificationCenter.defaultCenter.postNotificationNameObjectUserInfoDeliverImmediately('io.github.miyafcos.pathopen.test.%s', $(), $(), true); delay(0.3)" % name],
                    check=True, capture_output=True)
     end = time.time() + wait
     while time.time() < end and not OPENED.read_text():
@@ -122,6 +130,15 @@ def main() -> int:
     check("「入れました」の印を使い終えた", not (SUP / "welcome").exists())
     got = fire()
     check("キーでフォルダが開く", got.endswith("会社 Dropbox/業務関係/数学/13_進行マップ"), got)
+
+    time.sleep(1)
+    got = fire(name="copy")
+    check("Command + C の 2 回押しでも開く", got.endswith("会社 Dropbox/業務関係/数学/13_進行マップ"), got)
+    time.sleep(1)
+    got = host("これ/それ", True), host("これ/それ", False), host("よろしくお願いします", True), host("/Users/tanaka/無い/どこにも無い", True)
+    check("2 回押しは、パスか分からない文字で見つからなければ黙る", got[0] == (4, "") and "見つかりませんでした" in got[1][1], got)
+    check("2 回押しは、パスでない文字では何もしない", got[2] == (4, ""), got)
+    check("2 回押しでも、はっきりしたパスなら画面を頼む", got[3][1].startswith("@UI"), got)
 
     pid = status().get("pid")
     r = launch(APP)
