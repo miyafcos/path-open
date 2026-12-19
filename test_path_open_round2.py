@@ -316,7 +316,11 @@ class ShareTest(Base):
         root = self.T / "会社"
         (root / "資料").mkdir(parents=True)
         (root / "資料" / "年度").mkdir()
-        for text, want in ((r"\\no-such-host.invalid\共有\資料", False), (r"\\no-such-host.invalid\共有\資料\年度", True)):
+        used, new = {("no-such-host.invalid", "共有")}, set()  # 使ったことのある共有・ない共有 (ない共有は、いつも一覧)
+        for name, want, seen in (("資料", False, used), (r"資料\年度", True, used), (r"資料\年度", False, new)):
+            self.patch(rs.servers, "_visited", lambda seen=seen: seen)
+            self.patch(rs.servers, "_CACHE", None)
+            text = "\\\\no-such-host.invalid\\共有\\" + name
             cands = rs.resolve(text, roots=[(str(root), True)])
             self.assertTrue(cands, text)
             self.assertEqual(rs.should_auto_open(cands), want, text)

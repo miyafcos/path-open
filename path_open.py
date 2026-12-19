@@ -19,6 +19,7 @@
    "log": "%LOCALAPPDATA%\\\\PathOpen\\\\path_open.log", "log_paths": false}
 
 キーは %LOCALAPPDATA%\\PathOpen\\settings.json に保存する (設定画面と画面の部品は path_open_settings.py)。
+使ったことのない共有サーバー (\\\\サーバー名\\…) には、使う人が「OK」を押すまでつながない (path_open_servers.py)。
 パスを直す処理は path_open_resolver.py にある。ここは常駐・クリップボード・画面・ログ・入れる/外す。
 フォルダと確かめられた物だけを os.startfile で開き、それ以外は explorer /select で場所を見せる (ファイルを実行しない)。
 ログにはクリップボードの文字も開いたパスも残さない (長さとハッシュの頭・件数・種類だけ。log_paths が true の PC だけパスも残す)。
@@ -41,9 +42,10 @@ from datetime import datetime
 from pathlib import Path
 
 import path_open_resolver as rs
+import path_open_servers as servers
 import path_open_settings as st
 from path_open_files import (_is_admin, _k32, _text_digest, desktop_dir, double_click_action, drop_old, enable_startup_entry,
-                             make_shortcut, read_shortcuts, register_uninstall, restore_old, same_file, stage_exe, swap_exe,
+                             make_shortcut, name_exists, read_shortcuts, register_uninstall, restore_old, same_file, stage_exe, swap_exe,
                              uninstall_registered, unregister_uninstall)
 from path_open_pick import choose, close_notices, read_clipboard
 from path_open_pick import short as _short
@@ -63,7 +65,7 @@ SETUP_MUTEX_NAME = "Local\\PathOpenSetup"  # 入れる・外すの途中
 QUIT_EVENT_NAME = "Local\\PathOpenQuit"
 READY_EVENT_NAME = "Local\\PathOpenReady"  # キーを登録して待ち受けている間だけある
 INSTALL_DIR = Path(os.environ.get("LOCALAPPDATA") or rs.HOME) / APP_NAME
-SETTINGS_PATH = INSTALL_DIR / "settings.json"  # キー (設定画面で変える)
+SETTINGS_PATH = INSTALL_DIR / "settings.json"  # キー (設定画面で変える) と、つないでよい共有サーバー
 LOG_PATH = INSTALL_DIR / "path_open.log"  # 設定の log で変えられる
 STATUS_PATH = INSTALL_DIR / "status.json"  # 常駐が起動したときの結果 (ready・key_busy) と時刻
 LOG_MAX_BYTES = 1_000_000
@@ -148,6 +150,8 @@ def _launch_folder(path: str, as_dir: bool = True) -> threading.Thread:
     開けなかったときは、理由とやり直し方を 1 回だけ画面に出す。結果のログはここだけで書く。"""
     def run() -> None:
         try:
+            if not servers.allowed(path):
+                raise PermissionError("使ったことのない共有サーバーです。")
             if as_dir and os.path.isdir(path):
                 os.startfile(path)
             elif os.path.exists(path):
@@ -155,6 +159,7 @@ def _launch_folder(path: str, as_dir: bool = True) -> threading.Thread:
             else:
                 raise FileNotFoundError("見つかりません。移動したか、名前が変わったかもしれません。")
             log("launched", **_paths(path=path))
+            servers.remember(path)
         except Exception as e:
             log("open_failed", trace=_trace(800), **_paths(path=path))
             message(f"開けませんでした。\n\n{path}\n\n{_short(str(e), 200)}\n\n"
@@ -178,7 +183,8 @@ def message(text: str, title: str = "パスを開く", flags: int = 0x40) -> int
     return user32.MessageBoxW(None, text, title, flags | MB_TOPMOST | MB_SETFOREGROUND)
 
 
-def handle(text: str, interactive: bool = True) -> str:
+def handle(text: str, interactive: bool = True, agreed: str = "") -> str:
+    """1 回分の処理。agreed: つなぐと選ばれて探し直すときの、そのサーバー名 (ほかの場所で見つかった物は一覧で確かめる)。"""
     t0 = time.monotonic()
     digest = _text_digest(text)
     if not text.strip():
@@ -196,16 +202,21 @@ def handle(text: str, interactive: bool = True) -> str:
         log("not_found", text=digest, n_dead=len(dead), elapsed=elapsed, **_paths(dead=dead))
         if interactive:
             extra = f"\n\n応答しなかったため探していないドライブ: {', '.join(dead)}" if dead else ""
+            extra += servers.SIGN_IN_HINT if agreed else servers.REFUSED_HINT if rs.strange(rs.parse_variants(text)) else ""
             message("このパスは見つかりませんでした。\n\n" + _short(text, 300) + extra + KEY_HINT)
         return "not_found"
-    if should_auto_open(cands):
+    if should_auto_open(cands) and (not agreed or servers.host_of(cands[0].path) == agreed):
         log("auto", **found)  # 開けたかどうかは launched・open_failed に出る
         open_in_explorer(cands[0])
         return "opened"
     if not interactive:
         log("ambiguous", **found)
         return "ambiguous"
-    c = choose(cands, text, _RAISE, show_settings)
+    c = cands[0] if len(cands) == 1 and cands[0].kind == "server" else choose(cands, text, _RAISE, show_settings)
+    if c and c.kind == "server":
+        yes = servers.ask(c.path, message)
+        log("server_asked", yes=yes, **found)
+        return handle(text, agreed=servers.host_of(c.path)) if yes else "cancelled"
     if c:
         log("picked", at_row=cands.index(c), **found)
         open_in_explorer(c)
@@ -226,22 +237,12 @@ def _worker() -> None:
 
 
 def is_running() -> bool:
-    k32 = _k32()
-    h = k32.OpenMutexW(0x00100000, False, MUTEX_NAME)  # SYNCHRONIZE
-    if h:
-        k32.CloseHandle(h)
-        return True
-    return False
+    return name_exists("OpenMutexW", MUTEX_NAME)
 
 
 def is_ready() -> bool:
     """常駐がキーを登録して待ち受けているか。"""
-    k32 = _k32()
-    h = k32.OpenEventW(0x00100000, False, READY_EVENT_NAME)  # SYNCHRONIZE
-    if h:
-        k32.CloseHandle(h)
-        return True
-    return False
+    return name_exists("OpenEventW", READY_EVENT_NAME)
 
 
 def _write_status(state: str) -> None:
@@ -749,7 +750,7 @@ def main(argv: list[str] | None = None) -> int:
     a = ap.parse_args(argv)
     global HOTKEY
     apply_config(load_config())
-    HOTKEY = st.load_hotkey(SETTINGS_PATH)
+    HOTKEY, servers.STORE = st.load_hotkey(SETTINGS_PATH), SETTINGS_PATH
     if a.serve:
         return serve()
     if a.settings:

@@ -65,6 +65,7 @@ ARROW_LINE_RE = re.compile(r"[^\s→⇒>＞›»]\s*(?:→|⇒|>|＞|›|»)\s*[
 # 矢印の後ろが別の絶対パスの始まり (「X:\旧 → X:\新」は 2 つのパス)
 ARROW_ABS_RE = re.compile(r"\s*(?:→|⇒|>|＞|›|»)\s*(?=[「『\"]?(?:[A-Za-z]:[\\/¥￥＼／]|\\\\|/Users/|/Volumes/|~/|[a-z]{3,5}://))",
                           re.I)
+UNC_LONG_RE = re.compile(r"^\\\\[?.]\\UNC\\", re.I)  # 長いパスの書き方 (\\?\UNC\サーバー名\…)。ふつうの書き方に直す
 ENV_HEAD_RE = re.compile(r"^%([A-Za-z_][A-Za-z0-9_]*)%")
 # 箇条書きの番号 (「1. 」「(1) 」「【1】」「A. 」) と、頭の記号 (「▼」「※」「#」)
 LIST_MARK_RE = re.compile(r"^(?:[(（\[【]?\d{1,3}[.)．）\]】](?!\d)|[(（\[【][A-Za-zＡ-Ｚ][)）\]】]|[A-Za-zＡ-Ｚ][.．)）]|[①-⑳]"
@@ -153,7 +154,7 @@ def _split(s: str, table: dict) -> Parsed:
         s = os.environ[m.group(1)] + s[m.end():]
     if s.startswith("~"):
         s = HOME + s[1:]
-    s = s.translate(table)
+    s = UNC_LONG_RE.sub(r"\\\\", s.translate(table))
     drive = ""
     if s.startswith("\\\\"):
         parts = [p for p in s[2:].split("\\") if p]

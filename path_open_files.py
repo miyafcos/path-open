@@ -29,6 +29,15 @@ def _k32():
     return k32
 
 
+def name_exists(opener: str, name: str) -> bool:
+    """その名前の Mutex・イベントがあるか (opener は OpenMutexW か OpenEventW)。"""
+    k32 = _k32()
+    h = getattr(k32, opener)(0x00100000, False, name)  # SYNCHRONIZE
+    if h:
+        k32.CloseHandle(h)
+    return bool(h)
+
+
 def _is_admin() -> bool:
     try:
         return bool(ctypes.windll.shell32.IsUserAnAdmin())

@@ -12,6 +12,7 @@
 クラウドのドライブ (X:・G: など) は 1 階層の listdir と存在確認だけにし、再帰では読まない。
 探す場所の直下は 1 回の解決で 1 回だけ listdir し、名前の照合はメモリでする (探す場所が多くても呼び出しが増えない)。
 応答しないドライブは fs.DEAD_SECONDS のあいだ探す先から外す (Windows とホームのドライブは外さない)。
+使ったことのない共有サーバーのパスは、あるかを確かめずに kind="server" の候補として並べる (つなぐかは使う人が選ぶ)。
 """
 from __future__ import annotations
 
@@ -27,6 +28,7 @@ import unicodedata
 from dataclasses import dataclass
 
 import path_open_fs as fs
+import path_open_servers as servers
 from path_open_fs import dead_volumes  # noqa: F401 - path_open.py が使う
 from path_open_names import (FUZZY_CAP, FUZZY_MIN, WEAK_SCORE, _norm, dropped_matters,  # noqa: F401
                              near_names, only_text_before, similarity)
@@ -74,7 +76,7 @@ WEAK_SUFFIX_SCORE = 0.8  # 弱い ROOTS で後ろの 2 階層だけ一致
 @dataclass
 class Cand:
     path: str
-    kind: str  # exact | mapped | fuzzy | partial
+    kind: str  # exact | mapped | fuzzy | partial | server (使ったことのない共有サーバー。あるかは確かめていない)
     is_file: bool = False
     is_dir: bool = False
     score: float = 1.0
@@ -119,6 +121,7 @@ def configure(cfg: dict) -> None:
     ANCHORS = [(a["name"], _dirpath(a["path"])) for a in cfg.get("anchors", [])]
     REWRITES = [(_dirpath(w["from"]).rstrip("\\"), _dirpath(w["to"]).rstrip("\\")) for w in cfg.get("rewrites", [])]
     DETECT = {k: bool(cfg.get("detect", {}).get(k, True)) for k in ("dropbox", "google_drive", "fixed_drives")}
+    servers.own([HOME, *(r for r, _ in DEFAULT_ROOTS), *(a for _, a in ANCHORS), *(to for _, to in REWRITES)])
     _DETECTED = None
     LATE_DROPBOX.clear()
     FIRM_NOW.clear()
@@ -698,10 +701,28 @@ def _finish(cands: list[Cand]) -> list[Cand]:
     return out
 
 
+def strange(variants: list[Parsed]) -> list[Parsed]:
+    """使ったことのない共有サーバーのパス (書かれた順・共有ごとに 1 つ)。"""
+    got: dict[str, Parsed] = {}
+    for p in variants:
+        if p.drive and not p.cut and not servers.allowed(p.drive):
+            got.setdefault(p.drive, p)
+    return list(got.values())
+
+
 def resolve(text: str, roots: list[tuple[str, bool]] | None = None, total: float = fs.TOTAL_TIMEOUT) -> list[Cand]:
-    roots = roots or current_roots()
-    if not parse_variants(text):
+    variants = parse_variants(text)
+    if not variants:
         return []
+    got, new = _resolve(text, roots or current_roots(), total), strange(variants)
+    for c in got if new else []:  # 書かれたサーバーの中は見ていないので、ほかで見つかっても自動では開かない
+        _hold(c, "共有サーバーのパスも書いてある")
+    ask = [Cand(servers.shown(fs.join(p.drive, p.comps), 400), "server", score=0.5, cautious=True, src=p.src,
+                note="初めての共有サーバー。つなぐ前に確かめます") for p in new if servers.askable(p.drive)][:2]
+    return got[:MAX_CANDIDATES - len(ask)] + ask
+
+
+def _resolve(text: str, roots: list[tuple[str, bool]], total: float) -> list[Cand]:
     clock = fs.Clock(total)
     clock.main = {fs.volume(r) for r, strong in roots if strong}
     # 応答しない Dropbox にあるかもしれない (個人用の一覧が読めないだけなら、会社用の物は止めない)

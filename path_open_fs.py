@@ -2,6 +2,7 @@
 
 呼び出しは全部 daemon スレッドで動かし、時間内に返らなければ「あるか無いかが分からない」(Clock.unknown) に数える。
 応答しないドライブは DEAD_SECONDS のあいだ外す。Windows とホームのドライブは外さず、応答しなかったフォルダ (か一覧) だけを休む。
+使ったことのない共有サーバー (\\\\サーバー名\\…) への呼び出しは出さない (path_open_servers.py)。
 """
 from __future__ import annotations
 
@@ -10,6 +11,8 @@ import os
 import threading
 import time
 import unicodedata
+
+import path_open_servers as servers
 
 HOME = os.path.expanduser("~")
 
@@ -116,9 +119,13 @@ _PENDING_LOCK = threading.Lock()
 
 def submit(fn, *args) -> cf.Future:
     """呼び出しごとに daemon スレッドで動かす。終わっていない物が MAX_PENDING 本あれば出さずに _Busy にする。
+    fn の最初の引数はパス。使ったことのない共有サーバーなら呼ばない (あるかを見るだけで、サインインの情報が送られるため)。
     注: 応答しない所ではスレッドが残るが、その所は DEAD_SECONDS のあいだ呼ばず、総数も MAX_PENDING で止まる。"""
     global _PENDING
     fut: cf.Future = cf.Future()
+    if not servers.allowed(args[0]):
+        fut.set_exception(PermissionError("使ったことのない共有サーバー"))
+        return fut
     with _PENDING_LOCK:
         if _PENDING >= MAX_PENDING:
             fut.set_exception(_Busy())

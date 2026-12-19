@@ -230,7 +230,8 @@ class ResolveTest(unittest.TestCase):
         popen.assert_not_called()
 
     def test_24_unresponsive_unc_falls_back_to_roots(self):
-        patches = _slowed(["\\\\nas01"])
+        patches = _slowed(["\\\\nas01"]) + [mock.patch.object(fs.servers, "_visited", lambda: {("nas01", "share")}),
+                                           mock.patch.object(fs.servers, "_CACHE", None)]  # 使ったことのある共有
         for p in patches:
             p.start()
         try:

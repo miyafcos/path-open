@@ -1,6 +1,7 @@
 """path_open のキーの設定と設定画面 (Windows)。
 
-キーは %LOCALAPPDATA%\\PathOpen\\settings.json に {"hotkey": "Ctrl+Alt+O"} の形で保存する。
+キーは %LOCALAPPDATA%\\PathOpen\\settings.json に {"hotkey": "Ctrl+Alt+O"} の形で保存する
+(同じファイルの "servers" は、つないでよいと選ばれた共有サーバー。path_open_servers.py)。
 設定画面は、いまのキーを大きく見せ、「キーを変える」を押したあとに押されたキーの組み合わせをそのまま拾う。
 使えるキー: Ctrl・Alt・Shift・Win のうち 2 つ以上 (Ctrl か Alt を含む) + 英字・数字・F1〜F12。
 Ctrl+C のような 1 つだけの組み合わせは、コピーなどの普段の操作を奪うので使わせない。
@@ -96,13 +97,18 @@ def load_hotkey(path: Path) -> Hotkey:
 
 
 def save_hotkey(path: Path, hk: Hotkey) -> None:
+    save_value(path, "hotkey", hk.text())
+
+
+def save_value(path: Path, name: str, value) -> None:
+    """settings.json の 1 項目だけを書き換える (ほかの項目は残す)。"""
     path.parent.mkdir(parents=True, exist_ok=True)
     try:
         data = json.loads(path.read_text(encoding="utf-8-sig"))
-        data = data if isinstance(data, dict) else {}
-    except Exception:
+    except (FileNotFoundError, ValueError):  # 無い・中身が壊れている。読めなかっただけのときは、ほかの項目を消さないように書かない
         data = {}
-    data["hotkey"] = hk.text()
+    data = data if isinstance(data, dict) else {}
+    data[name] = value
     tmp = path.with_suffix(".json.tmp")
     tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
     os.replace(tmp, path)
