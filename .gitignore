@@ -1,0 +1,30 @@
+__pycache__/
+*.pyc
+.venv/
+venv/
+build/
+dist/
+*.spec
+*.log
+*.log.*
+*.app/
+*.xcarchive/
+*.zip
+.DS_Store
+
+# 自分の環境の設定 (見本は path_open.example.json)
+path_open.json
+config.json
+settings.json
+status.json
+
+# 鍵と署名
+*.p8
+*.p12
+*.cer
+*.mobileprovision
+asc.json
+notary.json
+export_options.plist
+.env
+.env.*

@@ -1,0 +1,11 @@
+{
+  "roots": [
+    {"path": "X:\\", "strong": true},
+    {"path": "~\\Documents\\案件", "strong": false}
+  ],
+  "anchors": [
+    {"name": "チームのフォルダの名前", "path": "X:\\"}
+  ],
+  "detect": {"dropbox": true, "google_drive": true, "fixed_drives": true},
+  "log_paths": false
+}
